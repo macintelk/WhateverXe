@@ -13745,12 +13745,12 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGRouteTopology", tglTopologyReady);
 				patcher.clearError();
 				
-				KernelPatcher::RouteRequest gen11[] {
+				/*KernelPatcher::RouteRequest gen11[] {
 						{"__ZN31AppleIntelFramebufferController18hwInitializeCStateEv", Gen11::callback->hwInitializeCState, Gen11::callback->ohwInitializeCState},
 						{"__ZN31AppleIntelFramebufferController20hwConfigureCustomAUXEb", Gen11::callback->hwConfigureCustomAUX, Gen11::callback->ohwConfigureCustomAUX},
 						};
 						patcher.routeMultiple(index, gen11, arrsize(gen11), address, size);
-						patcher.clearError();
+						patcher.clearError();*/
 				
 			}
 

@@ -128,21 +128,29 @@ private:
     bool adlsPLLTableReady {},adlsClockReady {},adlsPowerReady {},adlsPanelPWMReady {};
  XELP::PanelPWM adlsPanelPWM;
  mach_vm_address_t orgADLSLightUpEDP {},orgADLSPanelBacklight {};
- mach_vm_address_t orgTGLRegsNeedUpdate {};
- mach_vm_address_t orgTGLExitWake {},orgTGLEnterWake {},orgTGLPanelPowerSoft {};
  static bool adlsPanelPWMTarget(void *controller,void *&access,void *&power);
  static bool adlsCapturePanelPWM(void *controller);
  static uint32_t wrapADLSLightUpEDP(void *controller,void *fb,void *path,const void *timing);
- static bool wrapTGLRegsNeedUpdate(void *controller,void *fb,void *path,void *params,const void *timing,void *scaler);
- static uint64_t wrapTGLExitWake(void *fb);
- static uint64_t wrapTGLEnterWake(void *fb);
- static uint32_t wrapTGLPanelPowerSoft(void *controller,uint32_t state);
- static void tglSoftSleepBacklight(void *controller,bool on);
  static uint32_t wrapADLSPanelBacklight(void *controller,uint32_t brightness);
  static void wrapADLSPanelPWMEnable(void *access);
     mach_vm_address_t orgADLSPowerPG {};
     static uint8_t *adlsPowerTarget(void *power);
     static void wrapADLSPowerPG(void *power,bool enable,uint32_t requested);
+    __attribute__((noinline)) void routeTGLDisplayRetention(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size);
+    struct TGLDisplayRetention {
+        void *controller {};
+        uint64_t nativeHz {};
+        uint32_t pll {}, control {}, reference {}, requestedSlices {};
+    } tglDisplayRetention;
+    mach_vm_address_t orgTGLEnableHWDC6 {}, orgTGLDisableHWDC6 {};
+    IOLock *tglDC6Lock {};
+    bool tglDC6Ready {};
+    mach_vm_address_t tglDisplayVoltageLevel {}, tglCDClockTable {};
+    static void wrapTGLEnableHWDC6(void *controller);
+    static void wrapTGLDisableHWDC6(void *controller);
+    void *tglDisplayRetentionAccess(void *controller);
+    void saveTGLDisplayPower(void *controller);
+    void restoreTGLDisplayPower(void *controller);
     mach_vm_address_t orgComboEnableClocks {};
     static bool adlsClockTarget(void *controller,void *port,void *otherPort);
     mach_vm_address_t framebufferClockImage {};
@@ -258,6 +266,7 @@ private:
  bool prepareDisplay13BootScanout(IOPCIDevice *);
  mach_vm_address_t orgBootModeCompare {}, bootModeCaller {}, orgBootResourceInit {};
  static bool wrapBootModeCompare(void *,void *,void *,void *,const void *,void *);
+ static bool prepareDisplay13RGBMode(void *,void *,void *,uint32_t *,const void *,bool retained);
  static bool selectBootMode(void *,void *,void *,void *,const void *,void *);
  static void *wrapBootResourceInit(void *,uint32_t,void *);
     bool xelpBindProbe(void *controller);
@@ -538,6 +547,9 @@ private:
 	mach_vm_address_t orgTGLScanoutAllocate {}, orgTGLScanoutSetup {}, orgTGLPlaneUpdate {}, orgTGLAperture {};
 	mach_vm_address_t orgTGLPlaneSetup {}, orgTGLColorMode {}, orgTGLPixelInfo {};
 	mach_vm_address_t orgTGLModeTiming {};
+	mach_vm_address_t orgTGLRetainedMode {}, tglRetainedModeCaller {};
+	static bool selectTGLBootDepth(bool update, void *controller, void *fb, void *path, void *params, const void *timing, void *scaler);
+	static bool wrapTGLRetainedMode(void *, void *, void *, void *, const void *, void *);
 	bool tglPanelDepthReady {false};
  bool display13PanelPWMReady {},display13PanelPowerReady {},display13PanelProbeReady {};
  mach_vm_address_t orgDisplay13PanelPower {};
@@ -562,24 +574,9 @@ private:
  static void tglApplyPanelTiming(void *controller,bool apply);
  static void wrapTGLPanelConfig(void *controller,uint32_t config);
  static uint32_t wrapTGLPanelTiming(void *controller);
+	static bool prepareDisplay12RGBMode(void *controller,void *path,uint32_t *mode,bool retained);
 	static uint32_t tglPanelDepthPort(void *port);
 	static void wrapTGLModeTiming(void *controller,void *fb,void *timing);
-	// AI 修改: internal eDP fix, enabled by -wex-edp-fix-training. The
-	// LightUpEDP hook runs the donor's PPS off/T12/on sink reset and the
-	// DDI/PG power-domain repair before the native internal light-up.
-	bool tglPanelLightUpReady {};
-	mach_vm_address_t orgTGLPanelLightUp {};
-	mach_vm_address_t tglPanelPowerFunction {};
-	bool tglPanelPowerFunctionReady {},tglColdPanelCycleDone {};
-	bool tglEDPTrainingFixReady {};
-	static uint32_t wrapTGLPanelLightUp(void *controller, void *fb, void *path, const void *timing);
-	// AI 修改: DDI/PG power-domain repair, part of -wex-edp-fix-training.
-	bool tglEDPPowerDomainReady {};
-	mach_vm_address_t tglPowerWellEnableAux {},tglPowerWellDisableAux {};
-	mach_vm_address_t tglPowerWellEnableDDI {},tglPowerWellDisableDDI {};
-	mach_vm_address_t tglPowerWellEnableEngine {};
-	static uint32_t tglPanelAuxDDI(void *port);
-	static void tglPowerDomainRepair(void *controller,uint32_t ddi);
 	mach_vm_address_t orgTGLGamma10 {}, orgTGLRegisterWrite {}, orgTGLFastRegisterWrite {};
 	static void wrapTGLGamma10(void *path, void *transaction, uint32_t control);
 	static void wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value);

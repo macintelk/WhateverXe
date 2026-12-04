@@ -7514,6 +7514,7 @@ void intel_dmc_load_program(struct intel_display *display)
                 assert_dmc_loaded(display, dmc_id);
         }
 
+		gen9_set_dc_state(display,0);
         power_domains->dc_state = 0;
 
         gen9_set_dc_state_debugmask(display);
@@ -8944,13 +8945,14 @@ void intel_pps_unlock_regs_wa(struct intel_display *display)
 
 void Gen11::hwInitializeCState(void *that)
 {
+	
 	if (NBlue::callback->intel_opregion_setup()!=0) panic("BAD BIOS");
 	FBMemMgr_Init(that);
+	struct drm_i915_private *i915=NBlue::callback->i915b;
 	
-        struct drm_i915_private *i915=NBlue::callback->i915b;
-        //if (i915->inidmc) return;
+       if (i915->inidmc) return;
         struct intel_display *display=i915->display;
-        //i915->inidmc=true;
+        i915->inidmc=true;
         
         
         intel_pps_unlock_regs_wa(display);
@@ -8974,7 +8976,7 @@ void Gen11::hwInitializeCState(void *that)
                         intel_de_write(display, adpa_reg, adpa);
         }
         
-        //if (getMember<int>(that, kexticl ? 0xb38 : 0xb48) != 1) return;//dc6config
+        if (getMember<int>(that, kexticl ? 0xb38 : 0xb48) != 1) return;//dc6config
         
         if (parse_dmc_fw(display)!=0) return;
         

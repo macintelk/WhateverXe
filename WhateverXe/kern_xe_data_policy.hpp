@@ -40,14 +40,24 @@ inline Client clientForFile(const char *path, bool executable) {
     constexpr const char va[] = "/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/";
     if (!strncmp(path, va, sizeof(va)-1)) {
         path += sizeof(va)-1;
-        return !strcmp(path, "AppleIntelTGLGraphicsVADriver") || !strcmp(path, "TGLVA") || !strcmp(path, "P") ?
+        // G15 VP9 (26/11): V9 is the G15 VP9 context library the TGLVA loads (weak) next to the driver; without it
+        // Safari's in-process VP9 decode cannot create a context and YouTube falls back to 480p.
+        return !strcmp(path, "AppleIntelTGLGraphicsVADriver") || !strcmp(path, "TGLVA") || !strcmp(path, "P") ||
+               !strcmp(path, "V9") ?
             Client::WebKitGPU : Client::None;
     }
+    // G15 (26/11): the TGL VAME bundle (ME access for video, the path Apple's WebKit GPU sandbox already admits through
+    // AppleIntelMEUserClient / AppleIntelMEVABundleName); on real Macs it lives in /System/Library/Extensions.
+    if (!strcmp(path, "/Library/GPUBundles/AppleIntelTGLGraphicsVAME.bundle/Contents/MacOS/AppleIntelTGLGraphicsVAME"))
+        return Client::WebKitGPU;
     constexpr const char metal[] = "/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/";
     if (strncmp(path, metal, sizeof(metal)-1)) return Client::None;
     path += sizeof(metal)-1;
+    // G15 (26/11): impostor-real.dylib is the original impostor, renamed when the G15 stencilfix shim took the
+    // impostor.dylib name (the shim re-exports it); without it the Metal driver fails to load in WebKit GPU (no WebGL).
     return !strcmp(path, "AppleIntelTGLGraphicsMTLDriver") || !strcmp(path, "descriptor.dylib") ||
-        !strcmp(path, "impostor.dylib") || !strcmp(path, "libigdmd.dylib") || !strcmp(path, "CS") ? Client::WebKitGPU : Client::None;
+        !strcmp(path, "impostor.dylib") || !strcmp(path, "impostor-real.dylib") || !strcmp(path, "libigdmd.dylib") || !strcmp(path, "CS") ?
+        Client::WebKitGPU : Client::None;
 }
 inline bool readOnly(int mode) { return mode == 1; } // FREAD, no create/truncate/write flags.
 inline bool executeOnly(int prot, int flags) {

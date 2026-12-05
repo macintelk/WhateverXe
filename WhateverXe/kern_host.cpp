@@ -14,6 +14,7 @@
 
 static NBlue nblu;
 
+void g15KbdWakeInit(); // kern_g15_kbdwake.cpp: o teclado acorda o Deep Idle
 static size_t hostInstructionSize(const uint8_t *bytes,size_t length) {
  uint8_t code[32] {};memcpy(code,bytes,length<sizeof(code)?length:sizeof(code));
  Disassembler::hde_t ins {};
@@ -52,6 +53,7 @@ void XeHost::init() {
  xe.init();
  XeDataAccess::init();
 	nblu.init();
+ g15KbdWakeInit();
 }
 void XeHost::captureFirmware() {
  auto info=DeviceInfo::create();if(!info)return;
@@ -107,8 +109,8 @@ void XeHost::processKernel(KernelPatcher &patcher) {
   }
  }
 	nblu.iGPU=gpu;
-	nblu.deviceId = WIOKit::readPCIConfigValue(nblu.iGPU, WIOKit::kIOPCIConfigDeviceID);
-	nblu.pciRevision = WIOKit::readPCIConfigValue(nblu.iGPU, WIOKit::kIOPCIConfigRevisionID);
+		nblu.deviceId = WIOKit::readPCIConfigValue(nblu.iGPU, WIOKit::kIOPCIConfigDeviceID);
+		nblu.pciRevision = WIOKit::readPCIConfigValue(nblu.iGPU, WIOKit::kIOPCIConfigRevisionID);
  if(!active || resetFramebuffer==FB_DETECT){resetFramebuffer=FB_NONE;if(!systemWakeRecovery)graphics.switchOff();}
  DeviceInfo::deleter(info);
 }

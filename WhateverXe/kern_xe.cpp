@@ -15,6 +15,8 @@
 #include "kern_dsi_native_backing.hpp"
 #include "kern_dsi_native_mode.hpp"
 #include "kern_xe.hpp"
+#include "kern_g15_stampban.hpp"
+#include "kern_rpls_memory.hpp"
 #include "kern_framebuffer_donor.hpp"
 #include "kern_xelp_os.hpp"
 #include "kern_xelp_call_target.hpp"
@@ -91,6 +93,8 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_port_map.hpp"
 #include "kern_adls_clock.hpp"
 #include "kern_adls_boot.hpp"
+#include "kern_adls_plane_coherence.hpp"
+#include <pexpert/i386/boot.h>
 #include "kern_tgl_combo_signal.hpp"
 #include "kern_tgl_panel_depth.hpp"
 #include "kern_xelp_panel_power.hpp"
@@ -135,6 +139,9 @@ void endTGLBootMode(void *path) {
 #include <IOKit/IOMapper.h>
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
+#include <sys/sysctl.h>
+#include <kern/thread_call.h>
+#include <kern/clock.h>
 #include <IOKit/IOEventSource.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>
@@ -515,6 +522,39 @@ static bool tglAlderLakeNGoldenRestore(void *context);
 static void adlnCaptureOwnedGolden(void *context);
 uint32_t tglCPSCounts[17] {}; // attempts, failures, GGTT, pointer, RCS, samples,
                            // bit set/unset, last7304, last21C0, ptr match/mismatch
+// G15 9B.5 (05/12): o GuC 70 mora no XeGuC.kext. Ele publica "XeGuC" na raiz do IORegistry no start (antes do TGL e do
+// FB carregarem); sem "Off" no texto = ativo, e o modo firmware (sched4/guc70) liga sem boot-args. Os boot-args antigos
+// continuam valendo. -xeguc-noslpc tira o SLPC (a frequencia volta para o governador do WEX).
+static bool g15XeGuC() {
+ static int on=-1; if(on>0)return true;
+ const OSString *st=nullptr;
+ if(auto o=IORegistryEntry::getRegistryRoot()->getProperty("XeGuC"))st=OSDynamicCast(OSString,o);
+ const bool v=st && strncmp(st->getCStringNoCopy(),"Off",3)!=0;
+ if(v){on=1;IORegistryEntry::getRegistryRoot()->setProperty("G15XeGuCSeen",true);}
+ return v;
+}
+static bool g15Arg(const char *name) {
+ if(checkKernelArgument(name))return true;
+ if(!strcmp(name,"-wex-g15-sched4") || !strcmp(name,"-wex-g15-guc70"))return g15XeGuC();
+ if(!strcmp(name,"-wex-g15-guc70-slpc"))return g15XeGuC() && !checkKernelArgument("-xeguc-noslpc");
+ return false;
+}
+// G15 GuC 70 (etapa 6): modo 70 ligado e estado da etapa 6 (regset, 0x20E0, politica global), usados no batch abaixo.
+static bool g15Guc70On {};
+static bool g15NoCtxBB {}; static uint32_t g15V8h30[2] {};   // v8h30: 0x20D8 no batch, ARB enable no batch // v8h20
+static bool g15CtxBBVazio {}; // v8h21
+static bool g15Cs2580 {}; // v8h22
+static uint32_t g15E6[12] {};
+// G15 (21/11): workarounds de contexto no batch acima. g15CtxWaStat = {pares no LRI, amostras com o ponteiro do batch no
+// contexto residente, dessas com 0xE18C b15 ligado, ultimo 0xE18C, ultimo 0x7018, ultimo 0x7300, amostras sem o ponteiro}.
+static uint32_t g15CtxWaPairs;
+static uint32_t g15CtxWaStat[6];
+static bool g15CtxWaSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t out[7] {__atomic_load_n(&g15CtxWaPairs,__ATOMIC_RELAXED)};
+ for(unsigned i=0;i<6;++i)out[i+1]=__atomic_load_n(&g15CtxWaStat[i],__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(out,sizeof(out));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
 static bool tglCPSPrepare(void *owner) {
  __atomic_fetch_add(&tglCPSCounts[0],1,__ATOMIC_RELAXED);
  auto fail=[](){__atomic_fetch_add(&tglCPSCounts[1],1,__ATOMIC_RELAXED);return false;};
@@ -524,6 +564,13 @@ static bool tglCPSPrepare(void *owner) {
  // Startup is serialized by the native engine lifecycle. Never rewrite a
  // published batch while the engine may be using it.
  if(slot)return true;
+ // G15 GuC 70 v8h20 (03/12): no modo GuC sem batch por contexto (BB_PER_CTX_PTR). O slot fica nulo e o codigo nativo
+ // (0x7C21D) pula a escrita do 0x104C; nenhuma restauracao executa LRI extra. -wex-g15-guc70-ctxbb volta ao batch.
+ // v8h21 (03/12): padrao no GuC = batch por contexto VAZIO (so MI_BATCH_BUFFER_END): mecanismo ligado, sem os LRI.
+ // -wex-g15-guc70-nobb = v8h20 (sem batch); -wex-g15-guc70-ctxbb = batch completo.
+ // v8h22: o batch volta COMPLETO por padrao (o conteudo nao era a causa); o vazio do v8h21 fica com -wex-g15-guc70-bbvazio.
+ const bool g15BBEmpty=g15Guc70On && checkKernelArgument("-wex-g15-guc70-bbvazio");
+ if(g15Guc70On && checkKernelArgument("-wex-g15-guc70-nobb")){g15NoCtxBB=true;return true;}
  auto task=*reinterpret_cast<uint8_t **>(o+0x150);
  auto manager=*reinterpret_cast<uint8_t **>(o+0x1260);
  if(!task || !manager || *reinterpret_cast<void **>(task+0x10)!=owner)return fail();
@@ -549,8 +596,41 @@ static bool tglCPSPrepare(void *owner) {
  // complete TGL timer value after every context restore; no read/modify/write.
  // r160: Wa_1606931601, masked EU early-read disable. Existing multicast
  // steering is retained; this adds no CPU MMIO write or synchronization wait.
- const uint32_t batch[] {0,0x11000005,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x40004000,0x05000000};
- bzero(cpu,extent);memcpy(cpu,batch,sizeof(batch));
+ // G15 (21/11): workarounds de contexto do i915/xe (GRAPHICS 12.00 = TGL/RKL/ADL-S/RPL) no mesmo LRI. O SAMPLER_MODE e
+ // salvo na imagem de contexto (a escrita MMIO do g15GtWa se perdia), entao vai aqui, depois de cada restauracao:
+ //   GEN10_SAMPLER_MODE    0xE18C masked bit 15 (ENABLE_SMALLPL)                  Wa_1406941453
+ //   HIZ_CHICKEN           0x7018 masked bit 13 (HZ_DEPTH_TEST_LE_GE_OPT_DISABLE) Wa_1806527549
+ //   COMMON_SLICE_CHICKEN4 0x7300 masked bit 6  (DISABLE_TDC_LOAD_BALANCING_CALC) Wa_1606376872
+ // -wex-g15-ctxwa-off tira os 3; -wex-g15-ctxwa-e18c deixa so o 0xE18C. Leitura: "G15CtxWaLive" e linha G15-ctxwa do hang log.
+ uint32_t batch[32] {0,0,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x40004000};unsigned nb=8;
+ // G15 GuC 70 etapa 6: FF_SLICE_CS_CHICKEN1 0x20E0 masked bit 14 (GEN9_FFSC_PERCTX_PREEMPT_CTRL,
+ // WaEnablePreemptionGranularityControlByUMD, i915 rcs_engine_wa_init Gen9+). Registrador de contexto: a escrita MMIO se
+ // perde, entao vai no batch. So no modo GuC 70 (com o GuC fatiando o tempo a granularidade por contexto conta).
+ // -wex-g15-guc70-noffsc tira.
+ if(g15Guc70On && !checkKernelArgument("-wex-g15-guc70-noffsc")){batch[nb++]=0x20E0;batch[nb++]=0x40004000;g15E6[7]=1;}
+ // G15 GuC 70 v8h22 (03/12): CS_CHICKEN1 0x2580, nivel de preempcao GPGPU = THREAD GROUP (campo mascarado bits 2:1 = 01),
+ // como o i915 gen12_ctx_workarounds_init (WaDisableGPGPUMidThreadPreemption:gen12) e o Xe (GRAPHICS 1200-1210). Com 0x20E0[14]
+ // o nivel vem do contexto; o compute roda no RCS (CCS desligado) e o GuC preempta. -wex-g15-guc70-no2580 tira.
+ if(g15Guc70On && !checkKernelArgument("-wex-g15-guc70-no2580")){batch[nb++]=0x2580;batch[nb++]=0x00060002;g15Cs2580=true;}
+ if(!checkKernelArgument("-wex-g15-ctxwa-off")) {
+  batch[nb++]=0xE18C;batch[nb++]=0x80008000;
+  if(!checkKernelArgument("-wex-g15-ctxwa-e18c")) {
+   batch[nb++]=0x7018;batch[nb++]=0x20002000;
+   batch[nb++]=0x7300;batch[nb++]=0x00400040;
+  }
+ }
+ // G15 GuC 70 v8h30 (03/12): Wa_18022495364 (i915 gen12_emit_indirect_ctx_rcs, Gfx 12.0-12.10): GEN12_CS_DEBUG_MODE2
+ // 0x20D8 bit 6 (INSTRUCTION_STATE_CACHE_INVALIDATE) em toda restauracao de contexto. O driver Intel do Windows nesta maquina
+ // deixa 0x20D8 = 0x40; nos tinhamos 0. -wex-g15-guc70-no20d8 tira.
+ if(g15Guc70On && !checkKernelArgument("-wex-g15-guc70-no20d8")){batch[nb++]=0x20D8;batch[nb++]=0x00400040;g15V8h30[0]=1;}
+ batch[1]=0x11000000|(nb-3); // MI_LOAD_REGISTER_IMM: comprimento = 2*pares-1
+ // v8h30: MI_ARB_ON_OFF | MI_ARB_ENABLE no fim do batch de restauracao (o xe emite no inicio de todo anel; o EXECLIST_STATUS
+ // das travas mostra Arbitration Enable = 0). -wex-g15-guc70-noarb tira.
+ if(g15Guc70On && !checkKernelArgument("-wex-g15-guc70-noarb")){batch[nb++]=0x04000001;g15V8h30[1]=1;}
+ batch[nb++]=0x05000000;     // MI_BATCH_BUFFER_END
+ if(g15BBEmpty){batch[0]=0x05000000;batch[1]=batch[2]=0;nb=3;g15CtxBBVazio=true;} // v8h21: so o BB_END (pares = 0)
+ __atomic_store_n(&g15CtxWaPairs,(nb-3)/2,__ATOMIC_RELAXED);
+ bzero(cpu,extent);memcpy(cpu,batch,nb*4);
  if(tglContextCacheEnabled)TGLContextCache::batch(cpu);
  // Publish CPU writes before first GPU use, independent of LLC policy.
  for(unsigned i=0;i<extent;i+=64)asm volatile("clflush (%0)"::"r"(cpu+i):"memory");
@@ -565,6 +645,7 @@ static bool tglCPSPrepare(void *owner) {
 // Counts12..16: admitted clones, prior zero, prior different, installed, declined.
 static bool tglCPSRestorePointer(void *context,uintptr_t caller) {
  if(caller!=tglCPSRestoreCaller)return true; // leave native reset path untouched
+ if(g15NoCtxBB)return true; // v8h20: sem batch por contexto no modo GuC
  auto fail=[](){__atomic_fetch_add(&tglCPSCounts[16],1,__ATOMIC_RELAXED);return false;};
  auto c=static_cast<uint8_t *>(context);
  if(!c || c[0x6C]!=0)return fail();
@@ -648,6 +729,60 @@ static uint32_t tglHostRPSEncode(uint32_t requested,uint32_t boost,uint32_t caps
  if(f<lo)f=lo;if(f>hi)f=hi;
  return (f*3)<<23; // 50 MHz policy units -> 16.67 MHz hardware units
 }
+// G15 #176 (b00t0x/WhateverXe#176): governador pela atividade. Sem GuC a Apple deixa requested/boost (+0xEC8/+0xECC)
+// em RP0, entao a GT saia de cada RC6 na frequencia maxima (aqui 1450 MHz) mesmo com carga leve. A ocupacao vem do
+// contador do RC6 (0x138108, faixa sempre acessivel, unidades de 1280 ns): sem forcewake, sem espera, sem escrita MMIO.
+// Janela >= 16 ms: ocupada = 1 - RC6/tempo. >= 85 % vai direto a RP0; >= 60 % sobe 1/4 da faixa; < 30 % desce 1/4;
+// entre 30 e 60 % mantem. Comeca em RP1. Uma pausa longa entre chamadas conta como ociosa (o RC6 cobre a pausa).
+// debug.g15gtgov=0 volta na hora ao r285 (max(requested,boost)), sem sudo; -wex-g15-gtgov-off desliga desde o boot.
+// debug.g15gtgov_info: janelas, idas a RP0, subidas, descidas, frequencia atual e ocupacao da ultima janela.
+static int g15GtGov=1;
+static uint32_t g15GovBusyFlag, g15GovRc6, g15GovCur, g15GovPct;
+static uint64_t g15GovNs, g15GovWin, g15GovMax, g15GovUp, g15GovDown, g15GovReset;
+static uint32_t g15GovPick(volatile uint8_t *base,uint32_t caps) {
+ const uint32_t lo=(caps>>16)&255,rp1=(caps>>8)&255,hi=caps&255;
+ if(!lo || lo>hi || hi>85)return 0;
+ if(__atomic_exchange_n(&g15GovBusyFlag,1U,__ATOMIC_ACQUIRE)) {   // outra thread decidindo: usa a frequencia atual
+  const uint32_t cur=__atomic_load_n(&g15GovCur,__ATOMIC_RELAXED);
+  return (cur>=lo && cur<=hi) ? cur : hi;
+ }
+ uint64_t t,ns;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);
+ const uint32_t rc6=*reinterpret_cast<volatile uint32_t *>(base+0x138108);
+ uint32_t cur=g15GovCur;
+ const uint64_t el=ns-g15GovNs;
+ if(cur<lo || cur>hi || el>60000000000ULL) {          // 1a chamada, caps mudaram, ou pausa > 60 s (contador pode ter dado a volta)
+  if(!cur || cur<lo || cur>hi)cur=(rp1>=lo && rp1<=hi) ? rp1 : lo;
+  else cur=lo;
+  g15GovNs=ns;g15GovRc6=rc6;g15GovReset++;
+ } else if(el>=16000000ULL) {
+  const uint64_t idle=uint64_t(rc6-g15GovRc6)*1280ULL;
+  const uint32_t busy=idle>=el ? 0 : uint32_t((el-idle)*100/el);
+  const uint32_t step=(hi-lo+3)/4 ? (hi-lo+3)/4 : 1;
+  if(busy>=85) {if(cur!=hi){cur=hi;g15GovMax++;}}
+  else if(busy>=60) {if(cur<hi){cur=cur+step>hi ? hi : cur+step;g15GovUp++;}}
+  else if(busy<30) {if(cur>lo){cur=cur<lo+step ? lo : cur-step;g15GovDown++;}}
+  g15GovNs=ns;g15GovRc6=rc6;g15GovPct=busy;g15GovWin++;
+ }
+ __atomic_store_n(&g15GovCur,cur,__ATOMIC_RELAXED);
+ __atomic_store_n(&g15GovBusyFlag,0U,__ATOMIC_RELEASE);
+ return cur;
+}
+static int g15GtGovSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ int v=g15GtGov;const int e=sysctl_handle_int(oidp,&v,0,req);
+ if(!e && req->newptr){g15GtGov=v?1:0;__atomic_store_n(&g15GovCur,0U,__ATOMIC_RELAXED);}
+ return e;
+}
+static int g15GtGovInfoSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ char s[192];
+ snprintf(s,sizeof(s),"on %d | cur %u MHz | busy %u%% | windows %llu | toRP0 %llu up %llu down %llu | resets %llu | last %u MHz",
+   g15GtGov,g15GovCur*50,g15GovPct,g15GovWin,g15GovMax,g15GovUp,g15GovDown,g15GovReset,
+   ((__atomic_load_n(&tglHostRPSLast,__ATOMIC_RELAXED)>>23)/3)*50);
+ return sysctl_handle_string(oidp,s,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15gtgov,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15GtGovSysctl,"I","");
+SYSCTL_PROC(_debug,OID_AUTO,g15gtgov_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15GtGovInfoSysctl,"A","");
 uint32_t tglHostPMNotify(void *controller,uint32_t priority,uint32_t event,uint64_t *usage,uint32_t *frequency) {
  __atomic_fetch_add(&tglHostRPSCalls,1ULL,__ATOMIC_RELAXED);
  auto c=static_cast<uint8_t *>(controller);
@@ -657,7 +792,9 @@ uint32_t tglHostPMNotify(void *controller,uint32_t priority,uint32_t event,uint6
    auto base=*reinterpret_cast<volatile uint8_t **>(access+0x50);
    if(base) {
     const uint32_t caps=*reinterpret_cast<volatile uint32_t *>(base+0x145998);
-    const uint32_t encoded=tglHostRPSEncode(*reinterpret_cast<uint32_t *>(c+0xec8),
+    uint32_t encoded=0;
+    if(g15GtGov) {const uint32_t f=g15GovPick(base,caps);if(f)encoded=(f*3)<<23;}
+    if(!encoded)encoded=tglHostRPSEncode(*reinterpret_cast<uint32_t *>(c+0xec8),
       *reinterpret_cast<uint32_t *>(c+0xecc),caps);
     if(encoded) {
      *frequency=encoded;
@@ -677,9 +814,18 @@ uint32_t tglHostPMNotify(void *controller,uint32_t priority,uint32_t event,uint6
 // Schema: revision, valid, ns, RPSTAT1, RC6, Apple active counter, Apple freq,
 // requested/boost metadata, GuC/residency flags, read number. Limit 512 per boot.
 // Schema 285 appends callback calls/answers, last encoded request, and RP caps.
+// Schema 286 (G15, #87): read-only forcewake/RC6 view, no forcewake taken:
+// FORCEWAKE_ACK_GT 0x130044, ACK_RENDER 0xD84, ACK_MEDIA 0xD88, FORCEWAKE_GT 0xA188,
+// FORCEWAKE_RENDER 0xA278, FORCEWAKE_MEDIA 0xA270, RC_CONTROL 0xA090, RC_STATE 0xA094.
+// Schema 287 (G15, #87): per engine RCS/BCS/VCS0/VECS0, read-only, no forcewake:
+// MI_MODE (+0x9C, bit 9 idle), HEAD<<32|TAIL (+0x34/+0x30), ACTHD (+0x74), EXECLIST_STATUS_LO (+0x234).
+// Schema 288 (G15, #87): RC6 setup, read-only: RC6_LOCATION 0xD40, RC6_CTX_BASE 0xD48,
+// EI 0xA0A8, IDLE_HYST 0xA0AC, RC_SLEEP 0xA0B0, RC6_THRESHOLD 0xA0B8, PG_HYST 0xA0C4,
+// PG_ENABLE 0xA210, GUC_WOPCM_SIZE 0xC050, GUC_WOPCM_OFFSET 0xC340, GT_CORE_STATUS 0x138060,
+// RC6 wake rate limit 0xA09C.
 bool tglPowerSerialize(void *target,void *,OSSerialize *serializer) {
  static uint32_t reads=0;
- uint64_t q[16] {285};
+ uint64_t q[52] {288};
  q[12]=__atomic_load_n(&tglHostRPSCalls,__ATOMIC_RELAXED);
  q[13]=__atomic_load_n(&tglHostRPSAnswered,__ATOMIC_RELAXED);
  q[14]=__atomic_load_n(&tglHostRPSLast,__ATOMIC_RELAXED);
@@ -697,6 +843,18 @@ bool tglPowerSerialize(void *target,void *,OSSerialize *serializer) {
     q[7]=*reinterpret_cast<uint32_t *>(ctl+0xec8);
     q[8]=*reinterpret_cast<uint32_t *>(ctl+0xecc);
     q[9]=ctl[0xb68];q[10]=ctl[0x1904]|(uint32_t(ctl[0x1980])<<8);
+    const uint32_t fw[] {0x130044,0xD84,0xD88,0xA188,0xA278,0xA270,0xA090,0xA094};
+    for(unsigned i=0;i<8;++i)q[16+i]=*reinterpret_cast<volatile uint32_t *>(base+fw[i]);
+    if(*reinterpret_cast<uint32_t *>(access+0x60)>=0x1C9000) {
+     const uint32_t eng[] {0x2000,0x22000,0x1C0000,0x1C8000};
+     for(unsigned e=0;e<4;++e) {
+      auto r=[&](uint32_t o){return uint64_t(*reinterpret_cast<volatile uint32_t *>(base+eng[e]+o));};
+      auto m=q+24+e*4;
+      m[0]=r(0x9C);m[1]=r(0x34)<<32|r(0x30);m[2]=r(0x74);m[3]=r(0x234);
+     }
+    }
+    const uint32_t rc[] {0xD40,0xD48,0xA0A8,0xA0AC,0xA0B0,0xA0B8,0xA0C4,0xA210,0xC050,0xC340,0x138060,0xA09C};
+    for(unsigned i=0;i<12;++i)q[40+i]=*reinterpret_cast<volatile uint32_t *>(base+rc[i]);
     q[1]=1;
    }
   }
@@ -3276,6 +3434,14 @@ uint32_t tglConnectionCaller(void *caller) {
 constexpr uint32_t tglProgramCapacity = 512;
 struct TGLProgramRecord { uint64_t q[8]; };
 IOSimpleLock *tglProgramLock;
+// ADL-S plane 1A coherence state (kern_adls_plane_coherence.hpp). The lock only surrounds the pure decision.
+static IOSimpleLock *adlsPlaneLock {};
+static ADLSPlaneCoherence::State adlsPlaneState {};
+static ADLSPlaneCoherence::Video adlsBootVideo {};
+static volatile bool adlsPlaneFilterActive {};
+static bool adlsPlaneCoherenceEnabled {};
+struct ADLSPlanePending {void *plane;thread_t thread;ADLSPlaneCoherence::Shadow pre,post;bool valid;};
+static ADLSPlanePending adlsPlanePending {};
 // Keep the same binary, allocations and native hooks for observer A/B trials.
 // Disabled means no timestamp/copy/IRQ lock on writes; not an r64-equivalent ABI
 // or a claim that the remaining wrapper/observers are timing-neutral.
@@ -3591,6 +3757,938 @@ static bool tglTransitionRegister(unsigned long reg) {
 static TGLTrainingScopes tglTrainingScopes;
 static bool tglQuietTraining() {
 	return !tglDisplayTraceEnabled || tglTrainingScopes.active(reinterpret_cast<uintptr_t>(current_thread()));
+}
+
+// G15 (11/11): PSR1 do eDP interno, para o pacote sair de PC2/PC3 com a tela acesa e parada (WhateverXe #87).
+// So existe com o boot-arg wexg15psr=<modo> (sem ele nada aqui roda). O modo tambem muda na hora, sem sudo:
+//   sysctl debug.g15psr=<modo>  bit0 liga o PSR1 (rastreio por hardware: flip e cursor saem sozinhos, como o i915 em skl+)
+//                               bit1 PIPE_MISC[20]: a interrupcao de vblank ligada deixa de barrar a entrada (a Apple faz)
+//                               bit2 permite o DC6 com o PSR ligado (enableHWDC6 da Apple: ela tira o DC6 em volta da gama)
+//                               bit3 link em standby (como o EDPPSREnter da Apple) em vez de link desligado
+//                               bit4 PSR_CTL[12]: sai sem o despertar por AUX; bits 8-11 quadros parados ate entrar (0 = 6)
+// (11/11 21:40, 1o teste) a Apple desliga a energia do AUX A (0x45444) depois de cada transacao; o hardware precisa dela para
+// acordar o painel na saida (o i915 segura o AUX_IO com o PSR ligado): sem ela as saidas paravam em AUXACK e o painel ficava
+// em "ressincronizando" (DPCD 0x2008 = 4). Agora o pedido fica ligado enquanto o PSR estiver ligado (g15PsrAuxHeld).
+//   sysctl debug.g15psr_info    registradores e contadores; debug.g15psr_sink le o DPCD do painel (AUX)
+//   sysctl debug.g15reg=<reg>   le um registrador do display (diagnostico)
+// Sequencia do i915 v6.6 (intel_psr.c, PSR1): DPCD 0x170, cabecalho VSC, PSR_MASK, PSR_IMR, PSR_CTL (tempos do VBT:
+// TP1 e TP2/3 2500 us, link desligado). Saida (g15PsrSourceOff): 1 modeset, 2 disableDisplay, 3 repouso, 4 escrita que
+// desliga pipe/DDI/painel/CDCLK, 6 sysctl, 7 corrida com o armar. Rearma 3 s depois de cada modeset do eDP.
+static struct {void *ctl,*port;mach_vm_address_t rd,wr,auxRd,auxWr,dcOn,dcOff;} g15Psr;
+static IOLock *g15PsrLock=nullptr;static thread_call_t g15PsrCall=nullptr;
+static volatile uint32_t g15PsrMode=0,g15PsrOn=0,g15PsrGen=0,g15DcOn=0,g15PsrPm=0,g15PsrAuxHeld=0;
+static mach_vm_address_t g15DcOrgFastRd=0,g15DcOrgFastWr=0;
+static uint32_t g15PsrFail=0,g15PsrArms=0,g15PsrOffs[8]={},g15PsrPeek=0x60800,g15PsrDpcd=0x2008;
+static uint8_t g15PsrCaps[3]={};
+static uint32_t g15PsrR(uint32_t reg) {
+ auto a=*reinterpret_cast<void **>(static_cast<uint8_t *>(g15Psr.ctl)+0xC40);
+ return reinterpret_cast<uint32_t (*)(void *,unsigned long)>(g15Psr.rd)(a,reg);
+}
+static void g15PsrW(uint32_t reg,uint32_t v) {
+ auto a=*reinterpret_cast<void **>(static_cast<uint8_t *>(g15Psr.ctl)+0xC40);
+ reinterpret_cast<void (*)(void *,unsigned long,uint32_t)>(g15Psr.wr)(a,reg,v);
+}
+// G15 (12/11): DC5/DC6 com a tela acesa, por software (modo bit 2; bit 5 = so DC5). O modo 7 antigo (enableHWDC6 direto)
+// travou o WindowServer: sem TCON a Apple nao tira o DC6 antes do flip e a escrita no display desenergizado se perde.
+// Agora, como o DC_OFF do i915 em cada commit: todo acesso ao display pelos acessores (Read/Write/FastRead/FastWrite
+// Register32, faixas 0x40000-0xBFFFF e 0x16xxxx) tira o DC antes (g15DcTouch -> g15DcBlock, com spinlock e MMIO direto) e
+// o DC so volta depois de 300 ms sem acesso (g15DcTimer). A cada saida confere registradores contra a foto tirada antes
+// de permitir o DC; divergencia = g15DcBad (nao permite mais neste boot) e fica em debug.g15psr_info ("dcsw ...").
+// debug.g15dmc=1 troca o DMC da Apple (que nao e nenhum da Intel) pelo adls_dmc_ver2_01, como o intel_dmc_load_program.
+#include "kern_g15_adls_dmc.hpp"
+static IOSimpleLock *g15DcSpin=nullptr;static thread_call_t g15DcCall=nullptr;
+static volatile uint8_t *g15DcBase=nullptr;
+static volatile uint32_t g15DcArmed=0,g15DcBad=0,g15DcHooks=0;
+static volatile uint64_t g15DcLast=0;
+static uint32_t g15DcState=2,g15DcBlocks=0,g15DcAllows=0,g15DcMis=0,g15DcMisLog[6]={},g15DcWaitMax=0;static int g15DmcResult=-1;
+static const uint32_t g15DcRegs[][2]={{0x70008,0x80000000U},{0x60000,~0U},{0x6000C,~0U},{0x60400,~0U},{0x64000,0x8000000EU},
+ {0x70180,~0U},{0x70190,~0U},{0x6001C,~0U},{0x46000,~0U},{0x46070,0x80000000U},{0x46010,0x80000000U},{0x164280,~0U},
+ {0x60860,~0U},{0x45008,0x80000000U}};
+static uint32_t g15DcSnap[arrsize(g15DcRegs)];
+static inline uint32_t g15DcRd(uint32_t reg){return *reinterpret_cast<volatile uint32_t *>(g15DcBase+reg);}
+static inline void g15DcWr(uint32_t reg,uint32_t v){*reinterpret_cast<volatile uint32_t *>(g15DcBase+reg)=v;}
+static void g15DcSet(uint32_t state) { // gen9_write_dc_state do i915: regrava ate o DMC aceitar
+ const uint32_t want=(g15DcRd(0x45504)&~3U)|state;
+ g15DcWr(0x45504,want);
+ for(unsigned rw=0,rr=0;rw<100;) {
+  if(g15DcRd(0x45504)!=want){g15DcWr(0x45504,want);++rw;rr=0;} else if(rr++>5)break;
+ }
+}
+static void g15DcSchedule(uint32_t ms){uint64_t dl;clock_interval_to_deadline(ms,1000000,&dl);thread_call_enter_delayed(g15DcCall,dl);}
+static void g15DcBlock() {
+ bool did=false;
+ const IOInterruptState is=IOSimpleLockLockDisableInterrupt(g15DcSpin);
+ if(g15DcOn) {
+  g15DcSet(0);
+  unsigned t=0;for(;t<4000 && !(g15DcRd(0x70008)&0x80000000U);++t)IODelay(5);
+  if(t>g15DcWaitMax)g15DcWaitMax=t;
+  for(unsigned k=0;k<arrsize(g15DcRegs);++k) {
+   const uint32_t now=g15DcRd(g15DcRegs[k][0]);
+   if(!((now^g15DcSnap[k])&g15DcRegs[k][1]))continue;
+   if(g15DcMis<2){g15DcMisLog[3*g15DcMis]=g15DcRegs[k][0];g15DcMisLog[3*g15DcMis+1]=g15DcSnap[k];g15DcMisLog[3*g15DcMis+2]=now;}
+   ++g15DcMis;g15DcBad=1;
+  }
+  g15DcOn=0;++g15DcBlocks;did=true;
+ }
+ IOSimpleLockUnlockEnableInterrupt(g15DcSpin,is);
+ if(did && g15DcArmed && !g15DcBad)g15DcSchedule(150);
+}
+static inline void g15DcTouch(unsigned long reg) {
+ if(!g15DcArmed || !((reg>=0x40000 && reg<0xC0000) || (reg>=0x160000 && reg<0x170000)))return;
+ g15DcLast=mach_absolute_time();
+ __sync_synchronize();
+ if(g15DcOn)g15DcBlock();
+}
+static void g15DcTimer(thread_call_param_t,thread_call_param_t) {
+ if(!g15DcArmed || g15DcBad || !g15DcBase)return;
+ uint64_t ns;const uint64_t last=g15DcLast;absolutetime_to_nanoseconds(mach_absolute_time()-last,&ns);
+ if(ns<300000000ULL){g15DcSchedule(150);return;}
+ const IOInterruptState is=IOSimpleLockLockDisableInterrupt(g15DcSpin);
+ for(unsigned k=0;k<arrsize(g15DcRegs);++k)g15DcSnap[k]=g15DcRd(g15DcRegs[k][0]);
+ g15DcOn=1;__sync_synchronize();
+ const bool ok=g15DcLast==last && g15DcArmed && (g15DcSnap[0]&0x80000000U);
+ if(ok){g15DcSet(g15DcState);++g15DcAllows;} else g15DcOn=0;
+ IOSimpleLockUnlockEnableInterrupt(g15DcSpin,is);
+ if(!ok && g15DcArmed)g15DcSchedule(150);
+}
+static void g15DcDisarm() {
+ if(!g15DcSpin)return;
+ g15DcArmed=0;__sync_synchronize();
+ g15DcBlock();
+}
+static uint32_t g15DcFastRd(void *a,unsigned long reg) {
+ g15DcTouch(reg);return reinterpret_cast<uint32_t (*)(void *,unsigned long)>(g15DcOrgFastRd)(a,reg);
+}
+static void g15DcFastWr(void *a,unsigned long reg,uint32_t v) {
+ g15DcTouch(reg);reinterpret_cast<void (*)(void *,unsigned long,uint32_t)>(g15DcOrgFastWr)(a,reg,v);
+}
+// G15 (14/11): com o PSR1 ativo e a tela parada o pipe A dorme e o contador de quadros (0x70040) para; o
+// hwWaitForVBlank da Apple le esse contador e espera ele mudar ate 500 ms ("Wait for VBL timed out" / "did not wait for
+// frame change" no dmesg a cada 0,5 s). Antes da espera, com o PSR fora do ocioso, uma escrita em CURSURFLIVE do pipe A
+// forca a saida (psr_force_hw_tracking_exit do i915 em skl+); o PSR volta sozinho depois dos quadros parados.
+// debug.g15vbl=0 desliga o chute (comparacao); contadores e quem chama (desvio no kext) em debug.g15psr_info.
+// G15 (27/11): o chute deixou de bastar (27/11: 259 chutes, 254 "Wait for VBL timed out" no boot; em 14/11 eram 3 em 75).
+// Com o PSR ativo, depois do chute espera o contador do pipe A andar ate G15VblKickUs; se nao andar, devolve 0 sem
+// chamar o original (como as saidas da propria Apple no inicio do hwWaitForVBlank: pipe desligado, flag do FB). O
+// original so estouraria 500 ms e seguiria igual; o flip com PSR sai pelo rastreio do hardware. So no FB 0 (eDP, pipe A).
+// Registra o estado do PSR (0x60840[31:29]) no chute e depois da espera sem sucesso, para achar por que o chute falha.
+// debug.g15vbl=2 volta ao comportamento antigo (chute e espera original).
+static mach_vm_address_t g15OrgWaitVbl=0,g15FbBase=0;
+static volatile uint32_t g15VblWaits=0,g15VblKicks=0,g15VblKick=1,g15VblWoke=0,g15VblSkips=0;
+static uint32_t g15VblWho[4]={},g15VblWhoN[4]={},g15VblStIn[8]={},g15VblStOut[8]={};
+static constexpr uint32_t G15VblKickUs=20000;
+static int g15WaitVbl(void *that,void *fb,uint32_t arg) {
+ __sync_fetch_and_add(&g15VblWaits,1);
+ if(g15VblKick && g15PsrOn && that==g15Psr.ctl && g15Psr.rd && g15Psr.wr) {
+  const uint32_t st=g15PsrR(0x60840);
+  if(st!=~0U && (st&0xE0000000U)){
+   const uint32_t f0=g15PsrR(0x70040);
+   g15PsrW(0x700AC,0);__sync_fetch_and_add(&g15VblKicks,1);g15VblStIn[st>>29]++;
+   if(g15VblKick==1 && fb && *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb)+0x1DC)==0) {
+    bool woke=false;
+    for(uint32_t us=0;us<G15VblKickUs;us+=250){IODelay(250);if(g15PsrR(0x70040)!=f0){woke=true;break;}}
+    if(woke)__sync_fetch_and_add(&g15VblWoke,1);
+    else {
+     const uint32_t s2=g15PsrR(0x60840);if(s2!=~0U)g15VblStOut[s2>>29]++;
+     __sync_fetch_and_add(&g15VblSkips,1);
+     return 0;
+    }
+   }
+  }
+ }
+ const uint32_t who=static_cast<uint32_t>(reinterpret_cast<uintptr_t>(__builtin_return_address(0))-g15FbBase);
+ for(unsigned i=0;i<4;++i){
+  if(g15VblWho[i]==who){g15VblWhoN[i]++;break;}
+  if(!g15VblWho[i]){g15VblWho[i]=who;g15VblWhoN[i]=1;break;}
+ }
+ return reinterpret_cast<int (*)(void *,void *,uint32_t)>(g15OrgWaitVbl)(that,fb,arg);
+}
+static int g15VblSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ int v=static_cast<int>(g15VblKick);const int e=sysctl_handle_int(oidp,&v,0,req);
+ if(!e && req->newptr)g15VblKick=(v==1 || v==2)?static_cast<uint32_t>(v):0;
+ return e;
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15vbl,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15VblSysctl,"I","");
+static void g15PsrInit(uint32_t mode);
+// Fora do processKextFull (o quadro de pilha dele esta no limite do build). FastRead/FastWrite tambem passam pelo
+// g15DcTouch (o FastWrite pode ja ter rota da WEX: ai o toque fica no wrapTGLFastRegisterWrite).
+// G15 (14/11, WhateverXe #131, analise do gupaixao em outro G15 5530): logo da maca repetido 8x / em pedacos quando a UHD
+// assume no boot. O GOP entrega o console LINEAR em GGTT 0, mas IGAccelDisplayPipe::initResourceInfo descreve o recurso
+// do FB 0 com o EFITilingMode do Mac (X: res+0x194 = 2); o 1o blit do kernel le o console como X e o logo sai 8 vezes.
+// Depois do initFramebufferResource original, so para o console (memoria do aperture do sistema, GGTT 0, FB 0, geometria
+// igual ao boot_args.Video, 32 bpp/formato 0xC0, modo grafico sem -v, doador disse X e nao Y) grava res+0x194 = 0 (LINEAR),
+// a mesma escrita que o initResourceInfo faria. Superficies do WindowServer, espelho, escala e Y ficam intocados.
+// Guardas de bytes do doador (AppleIntelTGLGraphics 16.0.0 do Graphics 0.4.x); se nao casarem, nada e roteado.
+// Registro "G15FbResLinear" = {roteado, aplicado, inerte, ultimo motivo}. -wex-g15-fbres-linear-off desliga.
+// 14/11 (2a versao): a 1a aplicava em TODA recriacao do recurso do FB 0 (3 por boot) e o FB 0 passa a guardar conteudo X
+// do WindowServer depois da 1a troca de modo: a tela do desligamento saiu duplicada. O console LINEAR do GOP so existe
+// enquanto o plano mostra o console. 3a versao: aplica so na janela do console do boot (60 s e SURF do pipe A = 0 no hardware);
+// motivo 0x1000 = fora dela (o gupaixao aplica 4 vezes no boot, com prova no hardware).
+// Janela do console do boot (passos 1 e 2 do #131): so nos primeiros 60 s de uptime E com o plano 1 do pipe A ainda
+// mostrando GGTT 0 (PLANE_SURF lido no hardware pelo acessor do framebuffer, guardado na 1a escrita vista).
+typedef uint32_t (*G15RegRd)(void *,unsigned long);
+static int g15PcActive=-1;                       // passo 1: -1 = decidir na 1a escrita, 1 = adotado, 0 = recusado
+static void *g15PcAccess=nullptr;static G15RegRd g15PcRead=nullptr;
+static bool g15BootWindow(){uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns<60000000000ULL;}
+static uint32_t g15HwSurf(){return (g15PcAccess && g15PcRead)?g15PcRead(g15PcAccess,0x7019C):~0U;}
+// Diagnostico do #131 (14/11): "G15FbResLog" e "G15FlipLog" = as 12 primeiras chamadas, uma linha cada, com o uptime em ms.
+static uint32_t g15UpMs(){uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return static_cast<uint32_t>(ns/1000000ULL);}
+static void g15DiagLine(const char *key,unsigned &n,const char *line){
+ if(n>=12)return;n++;
+ auto root=IORegistryEntry::getRegistryRoot();
+ auto old=OSDynamicCast(OSArray,root->getProperty(key));
+ auto arr=old?OSArray::withArray(old,12):OSArray::withCapacity(12);
+ auto st=OSString::withCString(line);
+ if(arr && st){arr->setObject(st);root->setProperty(key,arr);}
+ OSSafeReleaseNULL(st);OSSafeReleaseNULL(arr);
+}
+static unsigned g15FbResLogN=0,g15FlipLogN=0;
+static mach_vm_address_t g15OrgFbRes=0;
+static uint32_t g15FbResStat[4]={};
+static void g15FbResPublish(){IORegistryEntry::getRegistryRoot()->setProperty("G15FbResLinear",g15FbResStat,sizeof(g15FbResStat));}
+static void *g15FbRes(void *pipe,uint32_t fbIndex,void *resource) {
+ void *memory=reinterpret_cast<void *(*)(void *,uint32_t,void *)>(g15OrgFbRes)(pipe,fbIndex,resource);
+ if(!pipe || !resource)return memory;
+ auto p=static_cast<const uint8_t *>(pipe);auto r=static_cast<uint8_t *>(resource);
+ auto accel=*reinterpret_cast<const uint8_t * const *>(p+0x88);
+ if(!accel)return memory;
+ uint64_t p12A0,p12B8,ggtt,rowBytes;uint32_t f28,idx,tiling,r108,format;uint16_t w,h;
+ memcpy(&p12A0,p+0x12A0,8);memcpy(&p12B8,p+0x12B8,8);memcpy(&f28,accel+0xF28,4);memcpy(&ggtt,p+0x12D0,8);memcpy(&idx,p+0x284,4);
+ memcpy(&tiling,r+0x194,4);memcpy(&r108,r+0x108,4);memcpy(&format,r+0x190,4);memcpy(&w,r+0xB0,2);memcpy(&h,r+0xB2,2);memcpy(&rowBytes,r+0xB8,8);
+ const uint8_t bpp=r[0xD8];
+ uint32_t why=0;
+ if(!memory)why|=2;
+ if(!(f28==2 || (!p12A0 && !p12B8)))why|=4;
+ if(ggtt)why|=8;
+ if(idx)why|=0x10;
+ const uint64_t vRow=PE_state.video.v_rowBytes,vW=PE_state.video.v_width,vH=PE_state.video.v_height,vD=PE_state.video.v_depth;
+ if(!vRow || rowBytes!=vRow)why|=0x40;
+ if(!vW || !vH || w!=vW || h!=vH)why|=0x80;
+ if(vD!=32 || bpp!=4 || format!=0xC0)why|=0x100;
+ if(PE_state.video.v_display!=1 || checkKernelArgument("-v"))why|=0x200;
+ if(tiling!=2)why|=0x400;
+ if(r108&(1U<<27))why|=0x800;
+ if(!g15BootWindow())why|=0x1000;               // so no boot (o passo 1 nosso, g15PcActive, fica desligado)
+ // (14/11, registro do boot) Aqui o accel+0xF28 = 0x80000003 e o console tambem vai para um recurso ESCALADO (memoria
+ // propria, GGTT != 0, mesma geometria) descrito X: as superficies do WindowServer copiavam dele e mostravam 8 macas por ~1 s.
+ // Teste: tambem esse recurso vira LINEAR, so com o plano do console adotado e ainda no ar (SURF 0) e nos 2 min do boot.
+ // Resultado: sem efeito (as 8 macas seguiram) -> tirado. Padrao dos boots: toda versao que aplicou o passo 2 mais de uma vez
+ // ficou PIOR (~1 s); so a 1a recriacao tem o console linear puro (entre a 1a e a 2a algo ja escreveu X em GGTT 0).
+ if(g15FbResStat[1])why|=0x2000;                 // passo 2 so na 1a recriacao do boot
+ g15FbResStat[3]=why;
+ if(!why){const uint32_t lin=0;memcpy(r+0x194,&lin,4);g15FbResStat[1]++;}else g15FbResStat[2]++;
+ g15FbResPublish();
+ {char line[200];snprintf(line,sizeof(line),"%u ms motivo %x fb %u ggtt %llx esc %llx/%llx f28 %u %ux%u row %llu fmt %x tile %u->%u hwsurf %x pc %d",
+  g15UpMs(),why,idx,ggtt,p12A0,p12B8,f28,w,h,rowBytes,format,tiling,why?tiling:0,g15HwSurf(),g15PcActive);
+  g15DiagLine("G15FbResLog",g15FbResLogN,line);}
+ return memory;
+}
+__attribute__((noinline)) static void g15FbResBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ // 14/11: nenhuma versao do #131 resolveu aqui (usuario pediu voltar): tudo do #131 so com -wex-g15-131 (teste).
+ // 14/11 noite: com o passo 1 do gupaixao o logo repetiu por mais tempo; tudo do #131 so com -wex-g15-131.
+ if(!checkKernelArgument("-wex-g15-131") || checkKernelArgument("-wex-g15-fbres-linear-off") || size<0x7F440)return;
+ const uint8_t head[]{0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53};
+ const uint8_t tilingStore[]{0x45,0x89,0xAF,0x94,0x01,0,0};
+ const uint8_t cmp12B8[]{0x4D,0x39,0xA6,0xB8,0x12,0,0},aperture[]{0x31,0xF6,0xFF,0x90,0xA8,0x09,0,0};
+ const char *resInit="__ZN18IGAccelDisplayPipe23initFramebufferResourceEjP16IOAccelResource2";
+ const char *resInfo="__ZN18IGAccelDisplayPipe16initResourceInfoEP16IOAccelResource2RK18IOPixelInformationb";
+ const bool ok=patcher.solveSymbol<mach_vm_address_t>(index,resInit,address,size)==address+0x7F160 &&
+  patcher.solveSymbol<mach_vm_address_t>(index,resInfo,address,size)==address+0x7EE9A &&
+  !memcmp(reinterpret_cast<void *>(address+0x7F160),head,sizeof(head)) &&
+  !memcmp(reinterpret_cast<void *>(address+0x7EF87),tilingStore,sizeof(tilingStore)) &&
+  !memcmp(reinterpret_cast<void *>(address+0x7F306),cmp12B8,sizeof(cmp12B8)) &&
+  !memcmp(reinterpret_cast<void *>(address+0x7F34C),aperture,sizeof(aperture));
+ patcher.clearError();
+ if(ok) {
+  KernelPatcher::RouteRequest route[]{{resInit,g15FbRes,g15OrgFbRes}};
+  g15FbResStat[0]=patcher.routeMultiple(index,route,arrsize(route),address,size)?1:3;
+ } else g15FbResStat[0]=2;
+ patcher.clearError();
+ g15FbResPublish();
+}
+// G15 (14/11, #131 passo 1, "plane coherence" do gupaixao, invariante do i915: o hardware nunca arma um SURF cujo buffer
+// nao bate com a CTL/STRIDE armadas). O doador arma PLANE_CTL X-tiled e PLANE_STRIDE 0xF (0x1E com o espelho 4K) enquanto
+// PLANE_SURF aponta o console LINEAR em GGTT 0: no boot o logo sai repetido, no wake o console e lido como X ~140 ms.
+// Adocao: na 1a escrita do doador nos registradores do plano 1 do pipe A, o hardware tem de mostrar o plano do GOP (ligado,
+// LINEAR, STRIDE x 64 == v_rowBytes, SURF 0, PLANE_SIZE do console), em modo grafico sem -v e 32 bpp. Adotado, para sempre:
+//  - CTL/STRIDE com o SURF do hardware em 0 (console): guarda o par do doador e escreve a CTL sem tiling e o STRIDE linear;
+//  - SURF 0 (rearma o console, ex.: wake/desligamento): escreve antes CTL linear e STRIDE linear;
+//  - SURF != 0 por MMIO (superficie propria): escreve antes o par do doador. (O flip do WindowServer vem pela GPU com CTL,
+//    STRIDE e SURF juntos e nao passa por aqui.)
+// O passo 2 (recurso do FB 0 descrito LINEAR) vale enquanto o plano estiver adotado: GGTT 0 fica sempre linear, dos dois lados.
+// -wex-g15-plane-coherence-off desliga. Registro "G15PlaneFix" = {adotado (1) / recusado (0), CTL linear, STRIDE linear,
+// SURF 0 coerente, par do doador devolvido, prova (CTL lida, STRIDE lido, SURF lido)}.
+typedef void (*G15RegWr)(void *,unsigned long,uint32_t);
+static uint32_t g15PcCtl=0,g15PcStride=0,g15PcHave=0,g15PcStat[8]={};
+static volatile uint32_t g15PcHeld=0;          // 1 = o par linear esta no hardware no lugar do par do doador
+static void g15PcPublish(){IORegistryEntry::getRegistryRoot()->setProperty("G15PlaneFix",g15PcStat,sizeof(g15PcStat));}
+static uint32_t g15PcFilter(void *access,unsigned long reg,uint32_t value,G15RegWr wr) {
+ if(!g15PcActive || (reg!=0x70180 && reg!=0x70188 && reg!=0x7019C))return value;
+ if(!g15PcAccess)g15PcAccess=access;
+ const uint32_t lin=static_cast<uint32_t>(PE_state.video.v_rowBytes/64);
+ if(g15PcActive<0) {
+  uint32_t ctl=~0U,str=~0U,surf=~0U,size=~0U;
+  if(g15PcRead){ctl=g15PcRead(access,0x70180);str=g15PcRead(access,0x70188);surf=g15PcRead(access,0x7019C);size=g15PcRead(access,0x70190);}
+  const uint32_t want=static_cast<uint32_t>(((PE_state.video.v_height-1)<<16)|(PE_state.video.v_width-1));
+  g15PcStat[5]=ctl;g15PcStat[6]=str;g15PcStat[7]=surf;
+  g15PcActive=checkKernelArgument("-wex-g15-131") && !checkKernelArgument("-wex-g15-plane-coherence-off") && !checkKernelArgument("-v") &&
+   PE_state.video.v_display==1 && PE_state.video.v_depth==32 && PE_state.video.v_rowBytes && !(PE_state.video.v_rowBytes&63) &&
+   ctl!=~0U && (ctl&0x80000000U) && !(ctl&0x1C00U) && (str&0x7FF)==lin && surf==0 && (size&0x1FFF1FFFU)==want;
+  g15PcStat[0]=g15PcActive;g15PcPublish();
+  if(!g15PcActive)return value;
+ }
+ if(reg==0x70180 || reg==0x70188) {
+  if(reg==0x70180){g15PcCtl=value;g15PcHave|=1;}else{g15PcStride=value;g15PcHave|=2;}
+  const uint32_t surf=g15PcRead?g15PcRead(access,0x7019C):~0U;
+  if(surf==0) {                                  // console no ar: segura o par do doador, escreve o par linear
+   if(reg==0x70180 && (value&0x1C00U)){value&=~0x1C00U;g15PcStat[1]++;g15PcHeld=1;}
+   if(reg==0x70188 && value!=lin){value=lin;g15PcStat[2]++;g15PcHeld=1;}
+  }
+ } else if(!value) {                             // SURF 0: o console volta a ser lido como LINEAR
+  if(wr){wr(access,0x70180,(g15PcHave&1?g15PcCtl:(g15PcRead?g15PcRead(access,0x70180):0x80000000U))&~0x1C00U);wr(access,0x70188,lin);g15PcHeld=1;}
+  g15PcStat[3]++;
+ } else {                                        // superficie propria por MMIO: o par do doador antes do SURF
+  if(wr && (g15PcHave&1))wr(access,0x70180,g15PcCtl);
+  if(wr && (g15PcHave&2))wr(access,0x70188,g15PcStride);
+  g15PcHeld=0;g15PcStat[4]++;
+ }
+ if(g15PcStat[1]+g15PcStat[2]+g15PcStat[3]+g15PcStat[4]<=16)g15PcPublish();
+ return value;
+}
+// G15 #131 (22/11, licao do i915 portado): em vez de brigar com o driver (plano linear forcado, recurso descrito linear -
+// 14/11, nada resolveu), a MEMORIA do console passa a bater com o que ele acredita. Na tomada do painel o driver arma o
+// plano 1 do pipe A em tiling X com SURF 0 (o console linear do GOP): lido como X = as macas listradas, e o WindowServer
+// copia o recurso do FB 0 (descrito X) para as superficies dele = macas alem do 1o quadro. Na 1a escrita de PLANE_SURF = 0
+// por MMIO depois de um PLANE_CTL com tiling X, com o hardware ainda mostrando o console (ligado, LINEAR, SURF 0, stride
+// do console), o console (1920x1080, 8 MB) e regravado no layout X do Gen12 (bloco 512 B x 8 linhas, sem swizzle) antes
+// da escrita passar: o plano e as copias leem a maca certa. Uma vez por boot, nos 2 primeiros minutos, modo grafico sem -v.
+// Mapa e copia temporaria preparados no boot (contexto seguro); no gancho so memcpy. -wex-g15-xtile-off desliga (e com
+// -wex-g15-131 fica desligado). Registro "G15ConsoleXTile" = {pronto, convertido, ms, motivo, CTL lido, SURF lido, STRIDE lido}:
+// motivo 1 desligado, 2 geometria, 3 sem memoria, 4 hardware nao mostra o console, 5 fora da janela.
+static uint8_t *g15XtFb=nullptr,*g15XtTmp=nullptr;static IOMemoryMap *g15XtMap=nullptr;static size_t g15XtLen=0;
+static uint32_t g15XtPitch=0,g15XtRows=0,g15XtStat[7]={},g15XtLastCtl=0;static volatile uint32_t g15XtDone=0;
+static void g15XtPublish(){IORegistryEntry::getRegistryRoot()->setProperty("G15ConsoleXTile",g15XtStat,sizeof(g15XtStat));}
+__attribute__((noinline)) static void g15XtBoot() {
+ const auto &v=PE_state.video;
+ if(checkKernelArgument("-wex-g15-xtile-off") || checkKernelArgument("-wex-g15-131") || checkKernelArgument("-v")){g15XtStat[3]=1;g15XtPublish();return;}
+ if(v.v_display!=1 || v.v_depth!=32 || !v.v_baseAddr || !v.v_rowBytes || (v.v_rowBytes&511) || !v.v_height || (v.v_height&7) ||
+    v.v_width*4>v.v_rowBytes){g15XtStat[3]=2;g15XtPublish();return;}
+ g15XtPitch=static_cast<uint32_t>(v.v_rowBytes);g15XtRows=static_cast<uint32_t>(v.v_height);g15XtLen=static_cast<size_t>(g15XtPitch)*g15XtRows;
+ IOMemoryDescriptor *md=IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(v.v_baseAddr),g15XtLen,kIODirectionInOut);
+ g15XtMap=md?md->createMappingInTask(kernel_task,0,kIOMapAnywhere|kIOMapWriteCombineCache):nullptr;
+ if(md)md->release();
+ g15XtTmp=static_cast<uint8_t *>(IOMalloc(g15XtLen));
+ if(!g15XtMap || !g15XtTmp){if(g15XtMap){g15XtMap->release();g15XtMap=nullptr;}if(g15XtTmp){IOFree(g15XtTmp,g15XtLen);g15XtTmp=nullptr;}
+  g15XtStat[3]=3;g15XtPublish();return;}
+ g15XtFb=reinterpret_cast<uint8_t *>(g15XtMap->getVirtualAddress());
+ g15XtStat[0]=1;g15XtPublish();
+}
+// G15 (25/11): registro SO DE LEITURA das chamadas ao Intel ME (o VAME do FairPlay usa o AppleIntelMEUserClient do
+// framebuffer). Pergunta do usuario: com o AMFI LIGADO o ME ainda responde "certificado de teste" (seletor 1 -> 01, lido em
+// 22/11 com lldb e AMFI desligado)? Guarda seletor, escalares e os primeiros bytes de entrada/saida de cada externalMethod
+// e o resultado do getFirmwareMode (mensagem 0x60009 ao ME). Nada e alterado. sysctl debug.g15me (texto). -wex-g15-me-off.
+static mach_vm_address_t g15OrgMeExt=0,g15OrgMeFw=0;
+static inline uint32_t g15Min(uint32_t x,uint32_t y){return x<y?x:y;}
+struct G15MeRec {uint32_t sel,ret,nIn,nOut,sIn,sOut;uint64_t in[4],out[4];uint8_t bIn[16],bOut[24];};
+static G15MeRec g15MeLog[64];
+static volatile uint32_t g15MeN=0;static volatile int g15MeFw=-1;static volatile uint32_t g15MeFwN=0;
+static IOReturn g15MeExtWrap(void *uc,uint32_t sel,IOExternalMethodArguments *a,IOExternalMethodDispatch *d,OSObject *t,void *r) {
+ const IOReturn rv=reinterpret_cast<IOReturn (*)(void *,uint32_t,IOExternalMethodArguments *,IOExternalMethodDispatch *,OSObject *,void *)>
+  (g15OrgMeExt)(uc,sel,a,d,t,r);
+ const uint32_t n=__sync_fetch_and_add(&g15MeN,1);auto &e=g15MeLog[n%64];
+ memset(&e,0,sizeof(e));e.sel=sel;e.ret=static_cast<uint32_t>(rv);
+ if(a) {
+  e.nIn=a->scalarInputCount;e.nOut=a->scalarOutputCount;e.sIn=a->structureInputSize;e.sOut=a->structureOutputSize;
+  for(uint32_t i=0;i<4 && a->scalarInput && i<a->scalarInputCount;++i)e.in[i]=a->scalarInput[i];
+  for(uint32_t i=0;i<4 && a->scalarOutput && i<a->scalarOutputCount;++i)e.out[i]=a->scalarOutput[i];
+  if(a->structureInput && !a->structureInputDescriptor)memcpy(e.bIn,a->structureInput,g15Min(a->structureInputSize,sizeof(e.bIn)));
+  if(a->structureOutput && !a->structureOutputDescriptor)memcpy(e.bOut,a->structureOutput,g15Min(a->structureOutputSize,sizeof(e.bOut)));
+ }
+ return rv;
+}
+// 25/11 (2a etapa): o "01" do seletor 1 e o byte +0xBF do controlador: comeca em 1 e, se a mensagem 0x60009 ao ME voltar com
+// status 0, vira NAO(resp[0x10]==1 || resp[0x13]==1). Para saber qual dos dois casos, registra a resposta CRUA de cada
+// sendMessage (pedido 16 bytes, retorno, tamanho e 24 bytes da resposta). So leitura.
+static mach_vm_address_t g15OrgMeSend=0;
+struct G15MeMsg {uint32_t ok,len,rlen;uint8_t req[16],resp[24];};
+static G15MeMsg g15MeMsgLog[16];static volatile uint32_t g15MeMsgN=0;
+// 25/11 (5a etapa): a mensagem 0x60001 (272 bytes, troca de chaves do VAME) e cifrada ou tem campos legiveis? Guarda as 4
+// ultimas mensagens com 64+ bytes INTEIRAS (pedido e resposta, ate 512 cada), para medir a entropia fora. So leitura.
+// sysctl debug.g15mebig (hex).
+struct G15MeBig {uint32_t ok,len,rlen,cap;uint8_t req[512],resp[512];};
+static G15MeBig g15MeBig[4];static volatile uint32_t g15MeBigN=0;
+static bool g15MeSendWrap(void *ctl,void *drv,void *req,uint32_t len,void *resp,uint32_t *rlen,bool f) {
+ uint8_t reqCopy[512];const uint32_t rc=g15Min(len,sizeof(reqCopy));if(req && len>=64)memcpy(reqCopy,req,rc);
+ const bool ok=reinterpret_cast<bool (*)(void *,void *,void *,uint32_t,void *,uint32_t *,bool)>(g15OrgMeSend)(ctl,drv,req,len,resp,rlen,f);
+ if(req && len>=64) {
+  const uint32_t b=__sync_fetch_and_add(&g15MeBigN,1);auto &g=g15MeBig[b%4];memset(&g,0,sizeof(g));
+  g.ok=ok;g.len=len;g.rlen=rlen?*rlen:0xFFFFFFFF;g.cap=rc;memcpy(g.req,reqCopy,rc);
+  if(resp && rlen)memcpy(g.resp,resp,g15Min(*rlen,sizeof(g.resp)));
+ }
+ const uint32_t n=__sync_fetch_and_add(&g15MeMsgN,1);auto &m=g15MeMsgLog[n%16];memset(&m,0,sizeof(m));
+ m.ok=ok;m.len=len;m.rlen=rlen?*rlen:0xFFFFFFFF;
+ if(req)memcpy(m.req,req,g15Min(len,sizeof(m.req)));
+ if(resp && rlen)memcpy(m.resp,resp,g15Min(*rlen,sizeof(m.resp)));
+ return ok;
+}
+static void *volatile g15MeCtl=nullptr;
+static bool g15MeFwWrap(void *ctl) {
+ g15MeCtl=ctl;
+ const bool v=reinterpret_cast<bool (*)(void *)>(g15OrgMeFw)(ctl);
+ g15MeFw=static_cast<uint8_t *>(ctl)[0xBF];__sync_fetch_and_add(&g15MeFwN,1);return v;
+}
+// 25/11 (3a etapa): SONDA de idioma do ME. As mensagens da Apple (cabecalho PXP api 1.0) voltam com status 0x1003. Pergunta
+// do usuario: falando a lingua nova (PXP 4.2, a do i915 no Linux) o ME entende? Envia pelo MESMO caminho do
+// getFirmwareMode (conexao embutida no controlador, ctl+0xC0) e serializado no workloop dele (ctl+0x88), como o doCmdAction.
+// Nada da Apple e alterado e nenhuma chave e tocada. sudo sysctl debug.g15meprobe=N; resultado em sysctl debug.g15me.
+//  1 = controle: o pedido da Apple (api 1.0, cmd 0x60009)      2 = o mesmo cmd 0x60009 declarando api 4.2
+//  3 = PXP42 INIT_SESSION (cmd 0x1e, sessao arb 0xf, modo heavy), igual ao i915      4 = api 4.2 com cmd inexistente 0x0
+// 25/11 (4a etapa, 0x1023): o modo 3 volta 0x1023. Antes de pedir a sessao o i915 liga KCR_INIT (0x320f0) bit 14
+// ALLOW_DISPLAY_ME_WRITES (kcr_pxp_enable) e depois espera KCR_SIP (0x32260) bit da sessao (0xf). MMIO direto pelo BAR
+// da GPU (xelpSelectedGPU, BAR 0x10), com forcewake GT+render num bit proprio (bit 7: a Apple usa os bits 0, 1 e 3).
+//  5 = so leitura: KCR_INIT, KCR_SIP, MOCS 0x4000 (conferencia: nunca e 0 com a GT acordada), acks do forcewake
+//  6 = liga o bit 14 do KCR_INIT, manda o INIT_SESSION do modo 3 e espera o SIP ate 100 ms; se o ME recusar, desliga o bit
+//  7 = limpeza: se o SIP tiver sessao, KCR_GLOBAL_TERMINATE (0x320f8)=1 e espera zerar; desliga o bit 14
+struct G15MeProbe {uint32_t mode,ok,rlen;uint8_t req[24],resp[32];uint32_t kcr[8];};
+static G15MeProbe g15MeProbeLog[8];static volatile uint32_t g15MeProbeN=0;
+static IOMemoryMap *g15KcrMap=nullptr;
+static volatile uint8_t *g15KcrBar() {
+ if(!g15KcrMap && xelpSelectedGPU) {
+  if(auto *m=xelpSelectedGPU->getDeviceMemoryWithRegister(0x10))g15KcrMap=m->map();
+ }
+ return g15KcrMap?reinterpret_cast<volatile uint8_t *>(g15KcrMap->getVirtualAddress()):nullptr;
+}
+static inline uint32_t g15KR(volatile uint8_t *b,uint32_t r){return *reinterpret_cast<volatile uint32_t *>(b+r);}
+static inline void g15KW(volatile uint8_t *b,uint32_t r,uint32_t v){*reinterpret_cast<volatile uint32_t *>(b+r)=v;(void)g15KR(b,r);}
+static bool g15KcrFw(volatile uint8_t *b,bool on) {
+ g15KW(b,0xA188,on?0x00800080:0x00800000);g15KW(b,0xA278,on?0x00800080:0x00800000);
+ if(!on)return true;
+ for(unsigned t=0;t<500;++t){if((g15KR(b,0x130044)&0x80) && (g15KR(b,0xD84)&0x80))return true;IODelay(100);}
+ return false;
+}
+static IOReturn g15MeProbeGated(OSObject *o,void *a0,void *,void *,void *) {
+ const uint32_t mode=static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a0));
+ uint32_t req[6]={0};uint32_t len=16;
+ switch(mode){
+  case 1: req[0]=0x00010000;req[1]=0x60009;break;
+  case 2: req[0]=0x00040002;req[1]=0x60009;break;
+  case 3: case 6: req[0]=0x00040002;req[1]=0x1e;req[3]=8;req[4]=2;req[5]=0xf;len=24;break;
+  case 4: req[0]=0x00040002;req[1]=0x0;break;
+  case 5: case 7: len=0;break;
+  default: return kIOReturnBadArgument;
+ }
+ uint32_t kcr[8]={0};volatile uint8_t *b=nullptr;bool fw=false;
+ if(mode>=5) {
+  b=g15KcrBar();if(!b)return kIOReturnNotReady;
+  fw=g15KcrFw(b,true);
+  kcr[0]=g15KR(b,0x320f0);kcr[1]=g15KR(b,0x32260);kcr[2]=g15KR(b,0x4000);kcr[3]=fw;
+  if(mode==6)g15KW(b,0x320f0,0x40004000);
+  if(mode==7) {
+   if(g15KR(b,0x32260)){g15KW(b,0x320f8,1);for(unsigned t=0;t<1000 && g15KR(b,0x32260);++t)IODelay(100);}
+   g15KW(b,0x320f0,0x40000000);
+  }
+  kcr[4]=g15KR(b,0x320f0);
+ }
+ uint8_t resp[0x100];memset(resp,0,sizeof(resp));uint32_t rlen=sizeof(resp);bool ok=true;
+ auto *ctl=reinterpret_cast<uint8_t *>(o);
+ if(len)ok=reinterpret_cast<bool (*)(void *,void *,void *,uint32_t,void *,uint32_t *,bool)>(g15OrgMeSend)(ctl,ctl+0xC0,req,len,resp,&rlen,false);
+ else rlen=0;
+ if(mode==6) {
+  uint32_t st=0;memcpy(&st,resp+8,4);
+  unsigned t=0;for(;t<1000 && !(g15KR(b,0x32260)&(1U<<0xf));++t)IODelay(100);
+  kcr[5]=g15KR(b,0x32260);kcr[6]=t;
+  if(!ok || st || !(kcr[5]&(1U<<0xf)))g15KW(b,0x320f0,0x40000000); // recusou: devolve o bit como estava
+  kcr[7]=g15KR(b,0x320f0);
+ }
+ if(mode==7){kcr[5]=g15KR(b,0x32260);kcr[7]=g15KR(b,0x320f0);}
+ if(b)g15KcrFw(b,false);
+ const uint32_t n=__sync_fetch_and_add(&g15MeProbeN,1);auto &p=g15MeProbeLog[n%8];memset(&p,0,sizeof(p));
+ p.mode=mode;p.ok=ok;p.rlen=rlen;memcpy(p.req,req,len);memcpy(p.resp,resp,g15Min(rlen,sizeof(p.resp)));memcpy(p.kcr,kcr,sizeof(kcr));
+ return ok?kIOReturnSuccess:kIOReturnError;
+}
+static int g15MeProbeSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;int v=0;
+ const int e=sysctl_handle_int(oidp,&v,0,req);
+ if(e || !req->newptr)return e;
+ // 25/11: o getFirmwareMode so roda quando um app abre o ME; sem isso, busca o controlador no registro
+ if(!g15MeCtl) {
+  auto *m=IOService::serviceMatching("AppleIntelMEClientController");
+  if(m) {
+   auto *it=IOService::getMatchingServices(m);m->release();
+   if(it){if(auto *svc=OSDynamicCast(IOService,it->getNextObject()))g15MeCtl=svc;it->release();}
+  }
+ }
+ auto *ctl=static_cast<OSObject *>(g15MeCtl);
+ if(!g15OrgMeSend || !ctl)return ENODEV;
+ auto *wl=OSDynamicCast(IOWorkLoop,*reinterpret_cast<OSObject **>(reinterpret_cast<uint8_t *>(ctl)+0x88));
+ if(!wl)return ENXIO;
+ return wl->runAction(g15MeProbeGated,ctl,reinterpret_cast<void *>(static_cast<uintptr_t>(v)))==kIOReturnSuccess?0:EIO;
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15meprobe,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,nullptr,0,g15MeProbeSysctl,"I","");
+static int g15MeSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ static char s[9000];size_t u=0;s[0]=0;
+ const uint32_t n=g15MeN;
+ u+=snprintf(s+u,sizeof(s)-u,"ready %d | modo (+0xBF apos getFirmwareMode) %d (chamadas %u) | externalMethod %u | sendMessage %u\n",g15OrgMeExt!=0,g15MeFw,g15MeFwN,n,g15MeMsgN);
+ u+=snprintf(s+u,sizeof(s)-u,"sonda: ctl %s | envios %u\n",g15MeCtl?"capturado":"AUSENTE",g15MeProbeN);
+ for(uint32_t k=(g15MeProbeN>8?g15MeProbeN-8:0);k<g15MeProbeN && u<sizeof(s)-400;++k) {
+  const auto &p=g15MeProbeLog[k%8];
+  u+=snprintf(s+u,sizeof(s)-u,"sonda#%u modo=%u ok=%u req=",k,p.mode,p.ok);
+  for(unsigned i=0;i<(p.mode==3||p.mode==6?24u:(p.mode==5||p.mode==7?0u:16u));++i)u+=snprintf(s+u,sizeof(s)-u,"%02x",p.req[i]);
+  u+=snprintf(s+u,sizeof(s)-u," rlen=%u resp=",p.rlen);
+  for(unsigned i=0;i<g15Min(p.rlen,32);++i)u+=snprintf(s+u,sizeof(s)-u,"%02x",p.resp[i]);
+  if(p.mode>=5)u+=snprintf(s+u,sizeof(s)-u," | KCR_INIT antes=%08x depois=%08x fim=%08x SIP antes=%08x depois=%08x espera=%u MOCS=%08x fw=%u",
+   p.kcr[0],p.kcr[4],p.kcr[7],p.kcr[1],p.kcr[5],p.kcr[6],p.kcr[2],p.kcr[3]);
+  u+=snprintf(s+u,sizeof(s)-u,"\n");
+ }
+ for(uint32_t k=(g15MeMsgN>16?g15MeMsgN-16:0);k<g15MeMsgN && u<sizeof(s)-400;++k) {
+  const auto &m=g15MeMsgLog[k%16];
+  u+=snprintf(s+u,sizeof(s)-u,"msg#%u ok=%u len=%u req=",k,m.ok,m.len);
+  for(unsigned i=0;i<g15Min(m.len,16);++i)u+=snprintf(s+u,sizeof(s)-u,"%02x",m.req[i]);
+  u+=snprintf(s+u,sizeof(s)-u," rlen=%u resp=",m.rlen);
+  for(unsigned i=0;i<(m.rlen==0xFFFFFFFF?0:g15Min(m.rlen,24));++i)u+=snprintf(s+u,sizeof(s)-u,"%02x",m.resp[i]);
+  u+=snprintf(s+u,sizeof(s)-u,"\n");
+ }
+ for(uint32_t k=(n>40?n-40:0);k<n && u<sizeof(s)-300;++k) {
+  const auto &e=g15MeLog[k%64];
+  u+=snprintf(s+u,sizeof(s)-u,"#%u sel=%u ret=%x in[%u]=%llx,%llx,%llx out[%u]=%llx,%llx,%llx sin=%u:",k,e.sel,e.ret,e.nIn,e.in[0],e.in[1],e.in[2],
+   e.nOut,e.out[0],e.out[1],e.out[2],e.sIn);
+  for(unsigned i=0;i<g15Min(e.sIn,16);++i)u+=snprintf(s+u,sizeof(s)-u,"%02x",e.bIn[i]);
+  u+=snprintf(s+u,sizeof(s)-u," sout=%u:",e.sOut);
+  for(unsigned i=0;i<g15Min(e.sOut,24);++i)u+=snprintf(s+u,sizeof(s)-u,"%02x",e.bOut[i]);
+  u+=snprintf(s+u,sizeof(s)-u,"\n");
+ }
+ return sysctl_handle_string(oidp,s,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15me,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15MeSysctl,"A","");
+static int g15MeBigSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ static char s[9000];size_t u=0;s[0]=0;const uint32_t n=g15MeBigN;
+ u+=static_cast<size_t>(snprintf(s+u,sizeof(s)-u,"mensagens grandes: %u\n",n));
+ for(uint32_t k=(n>4?n-4:0);k<n && u<sizeof(s)-2200;++k) {
+  const auto &g=g15MeBig[k%4];
+  u+=static_cast<size_t>(snprintf(s+u,sizeof(s)-u,"big#%u ok=%u len=%u rlen=%u\nreq=",k,g.ok,g.len,g.rlen));
+  for(unsigned i=0;i<g.cap;++i)u+=static_cast<size_t>(snprintf(s+u,sizeof(s)-u,"%02x",g.req[i]));
+  u+=static_cast<size_t>(snprintf(s+u,sizeof(s)-u,"\nresp="));
+  for(unsigned i=0;i<(g.rlen==0xFFFFFFFF?0:g15Min(g.rlen,512));++i)u+=static_cast<size_t>(snprintf(s+u,sizeof(s)-u,"%02x",g.resp[i]));
+  u+=static_cast<size_t>(snprintf(s+u,sizeof(s)-u,"\n"));
+ }
+ return sysctl_handle_string(oidp,s,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15mebig,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15MeBigSysctl,"A","");
+__attribute__((noinline)) static void g15MeBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ if(checkKernelArgument("-wex-g15-me-off"))return;
+ KernelPatcher::RouteRequest r[] {
+  {"__ZN22AppleIntelMEUserClient14externalMethodEjP25IOExternalMethodArgumentsP24IOExternalMethodDispatchP8OSObjectPv",g15MeExtWrap,g15OrgMeExt},
+  {"__ZN28AppleIntelMEClientController15getFirmwareModeEv",g15MeFwWrap,g15OrgMeFw},
+  {"__ZN28AppleIntelMEClientController11sendMessageEP15MEIDriverData_tPvjS2_Pjb",g15MeSendWrap,g15OrgMeSend}};
+ const bool ok=patcher.routeMultiple(index,r,3,address,size);patcher.clearError();
+ if(!ok){g15OrgMeExt=0;g15OrgMeFw=0;g15OrgMeSend=0;}
+ sysctl_register_oid(&sysctl__debug_g15me);
+ sysctl_register_oid(&sysctl__debug_g15meprobe);
+ sysctl_register_oid(&sysctl__debug_g15mebig);
+ IORegistryEntry::getRegistryRoot()->setProperty("G15MeLogReady",ok);
+}
+// Os registradores do plano tem buffer duplo e a leitura devolve o valor PENDENTE (1o boot do teste, 22/11: CTL lido ja em
+// X no SURF 0, motivo 4). A prova do console e feita na 1a escrita de CTL em X, ANTES de ela passar: CTL ligado e LINEAR,
+// SURF 0 e stride do console = o estado do firmware. A conversao vem depois, na 1a escrita de SURF 0.
+static uint32_t g15XtProof=0;                            // 1 = console provado, 2 = recusado
+static void g15XtFilter(void *access,unsigned long reg,uint32_t value) {
+ if(!g15XtFb || g15XtDone || !g15PcRead)return;
+ if(reg==0x70180) {
+  g15XtLastCtl=value;
+  if(g15XtProof || (value&0x1C00U)!=0x400U || !(value&0x80000000U))return;
+  const uint32_t ctl=g15PcRead(access,0x70180),str=g15PcRead(access,0x70188),surf=g15PcRead(access,0x7019C);
+  g15XtStat[4]=ctl;g15XtStat[5]=surf;g15XtStat[6]=str;
+  // 2o boot (22/11): STRIDE lido ja no valor pendente do X (escrito antes do CTL) = 15 (x 512 B); aceita as duas unidades
+  const uint32_t st=str&0x7FFU;
+  g15XtProof=(ctl!=~0U && (ctl&0x80000000U) && !(ctl&0x1C00U) && surf==0 && (st*64==g15XtPitch || st*512==g15XtPitch))?1:2;
+  if(g15XtProof==2){g15XtDone=1;g15XtStat[3]=4;g15XtPublish();}
+  return;
+ }
+ if(reg!=0x7019C || value!=0 || g15XtProof!=1 || (g15XtLastCtl&0x1C00U)!=0x400U)return;
+ g15XtDone=1;
+ if(g15UpMs()>120000){g15XtStat[3]=5;g15XtPublish();return;}
+ const uint64_t t0=mach_absolute_time();
+ memcpy(g15XtTmp,g15XtFb,g15XtLen);                       // o console linear
+ const uint32_t tilesX=g15XtPitch/512;
+ for(uint32_t y=0;y<g15XtRows;++y) {                       // X do Gen12: blocos de 4 KB = 512 B x 8 linhas, em linhas de blocos
+  const uint8_t *src=g15XtTmp+static_cast<size_t>(y)*g15XtPitch;
+  uint8_t *row=g15XtFb+static_cast<size_t>(y>>3)*tilesX*4096+static_cast<size_t>(y&7)*512;
+  for(uint32_t tx=0;tx<tilesX;++tx)memcpy(row+static_cast<size_t>(tx)*4096,src+static_cast<size_t>(tx)*512,512);
+ }
+ uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-t0,&ns);
+ g15XtStat[1]=1;g15XtStat[2]=static_cast<uint32_t>(ns/1000000ULL);g15XtPublish();
+}
+// O 1o quadro do WindowServer (e todo flip) chega pela GPU so com o SURF: sem isto o plano seguia com o par linear e a
+// superficie X do WindowServer era lida como linear (logo repetido ~1 s). Antes de cada PerformFlipTransaction, com o par
+// linear no hardware, escreve o par do doador por MMIO: CTL/STRIDE sao armados so pelo proximo SURF (o do flip), entao o
+// console continua linear ate a troca. Registro G15PlaneFix[4] conta tambem estas devolucoes.
+static mach_vm_address_t g15OrgFlip=0;
+static G15RegWr g15PcWrite=nullptr;
+static int g15FlipHook(void *fb,void *trans,uint64_t arg,void *params) {
+ const uint32_t held=g15PcHeld,s0=g15HwSurf(),c0=(g15PcAccess && g15PcRead)?g15PcRead(g15PcAccess,0x70180):~0U;
+ if(g15PcHeld && g15PcAccess && g15PcWrite) {
+  if(g15PcHave&1)g15PcWrite(g15PcAccess,0x70180,g15PcCtl);
+  if(g15PcHave&2)g15PcWrite(g15PcAccess,0x70188,g15PcStride);
+  g15PcHeld=0;g15PcStat[4]++;g15PcPublish();
+ }
+ const int ret=reinterpret_cast<int (*)(void *,void *,uint64_t,void *)>(g15OrgFlip)(fb,trans,arg,params);
+ if(g15FlipLogN<12){char line[160];const uint32_t s1=g15HwSurf(),c1=(g15PcAccess && g15PcRead)?g15PcRead(g15PcAccess,0x70180):~0U;
+  snprintf(line,sizeof(line),"%u ms segurando %u surf %x->%x ctl %x->%x doador %x/%x ret %x",g15UpMs(),held,s0,s1,c0,c1,g15PcCtl,g15PcStride,ret);
+  g15DiagLine("G15FlipLog",g15FlipLogN,line);}
+ return ret;
+}
+__attribute__((noinline)) static void g15PcBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size,mach_vm_address_t wr) {
+ if(!checkKernelArgument("-wex-g15-131") || checkKernelArgument("-wex-g15-plane-coherence-off")){g15PcActive=0;return;}
+ g15PcWrite=reinterpret_cast<G15RegWr>(wr);
+ KernelPatcher::RouteRequest route("__ZN21AppleIntelFramebuffer22PerformFlipTransactionEP30IOAccelDisplayPipeTransaction2yP21FlipTransactionParams",g15FlipHook,g15OrgFlip);
+ const bool ok=wr && patcher.routeMultiple(index,&route,1,address,size);
+ patcher.clearError();
+ IORegistryEntry::getRegistryRoot()->setProperty("G15PlaneFlipHook",ok);
+ if(!ok)g15PcActive=0;                           // sem o gancho do flip o passo 1 nao e seguro: fica recusado
+}
+// 9B.4 (05/12): o GuC 70 deste fork (etapas 0-8 e 9B: troca do firmware, ADS, CTB, envio, recuperacao, repouso,
+// SLPC, GuCRC, PG e os diagnosticos dele) foi movido inteiro para o XeGuC.kext (hackintosh-g15/kexts/XeGuC,
+// kern_guc70.cpp). Ficam aqui o portao do FB no modo firmware e o registro do pcode (wrapTGLMailbox*).
+// G15 (28/11): no teste do escalonador 4 (-wex-g15-sched4, sem -disablegfxfirmware) os ganchos de DISPLAY do WEX
+// precisam continuar (IRQ do framebuffer, threading do controlador, capturas); sem eles o boot trava em pontos
+// aleatorios antes do acelerador. Os ganchos do escalonador de host (IGInterruptBridge/submit/wait/CSB/RPS/recuperacao)
+// continuam so com -disablegfxfirmware.
+// G15 (29/11): no modo firmware o boot trava quando o start do FB e o do acelerador correm juntos (pontos variados:
+// FB start, logo apos registerWithFramebufferController, initInterruptBridge); sem acelerador sobe. O start do
+// acelerador espera o do FB terminar (ate 30 s). -wex-g15-sched4-noserial desliga.
+static volatile bool g15FbStartDone {};
+static bool g15DisplayFwGate() {
+ return checkKernelArgument("-disablegfxfirmware") || g15Arg("-wex-g15-sched4");
+}
+
+// Teto de 1200 MHz (04/12): registro dos comandos que o driver da Apple manda ao mailbox pcode (0x138124), pelos
+// embrulhos wrapTGLMailboxRead/ReadData/Write (ja seguram o portao do pcode, entao a tabela fica serializada). So
+// memoria (o caminho microWait nao pode logar nem dormir). sysctl debug.g15pcode_info: tipo (L leitura, D leitura com
+// dado, E escrita), comando, dado, vezes, ultimo resultado das leituras.
+struct G15PcEnt { uint32_t tipo, cmd, dado, n, res; };
+static G15PcEnt g15PcTab[40] {}; static uint32_t g15PcUsed {}, g15PcLost {};
+static void g15PcRec(uint32_t tipo,uint32_t cmd,uint32_t dado,uint32_t res) {
+ for(uint32_t i=0;i<g15PcUsed;++i){auto &e=g15PcTab[i];if(e.tipo==tipo&&e.cmd==cmd&&e.dado==dado){++e.n;e.res=res;return;}}
+ if(g15PcUsed<40){g15PcTab[g15PcUsed++]={tipo,cmd,dado,1,res};}else ++g15PcLost;
+}
+static int g15PcInfoSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ static char t[2400]; size_t L=0; t[0]=0;
+ L+=snprintf(t+L,sizeof(t)-L,"entradas %u perdidas %u",g15PcUsed,g15PcLost);
+ for(uint32_t i=0;i<g15PcUsed && L<sizeof(t)-1;++i){auto &e=g15PcTab[i];
+  L+=snprintf(t+L,sizeof(t)-L," | %c cmd %08x dado %08x x%u res %08x","LDE"[e.tipo<3?e.tipo:0],e.cmd,e.dado,e.n,e.res);}
+ return sysctl_handle_string(oidp,t,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15pcode_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15PcInfoSysctl,"A","");
+
+__attribute__((noinline)) static void g15PsrBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size,bool fastWrRouted) {
+ uint32_t psr=0;
+ if(!PE_parse_boot_argn("wexg15psr",&psr,sizeof(psr)))return;
+ g15PsrInit(psr);
+ KernelPatcher::RouteRequest dcRd("__ZN31AppleIntelRegisterAccessManager18FastReadRegister32Em",g15DcFastRd,g15DcOrgFastRd);
+ uint32_t hooks=patcher.routeMultiple(index,&dcRd,1,address,size)?1:0;patcher.clearError();
+ if(fastWrRouted)hooks|=2;
+ else {
+  KernelPatcher::RouteRequest dcWr("__ZN31AppleIntelRegisterAccessManager19FastWriteRegister32Emj",g15DcFastWr,g15DcOrgFastWr);
+  if(patcher.routeMultiple(index,&dcWr,1,address,size))hooks|=2;
+  patcher.clearError();
+ }
+ g15FbBase=address;
+ KernelPatcher::RouteRequest vbl("__ZN31AppleIntelFramebufferController15hwWaitForVBlankEP21AppleIntelFramebufferj",g15WaitVbl,g15OrgWaitVbl);
+ if(patcher.routeMultiple(index,&vbl,1,address,size))hooks|=4;
+ patcher.clearError();
+ g15DcHooks=hooks;
+ sysctl_register_oid(&sysctl__debug_g15vbl);
+}
+// Com o PSR desligado e o DC fora (chamado com o g15PsrLock e o spinlock). 0 = carregado e conferido.
+static int g15DmcLoad() {
+ if(!g15DcBase || g15PsrOn || g15DcOn)return 1;
+ if(g15DcRd(0x45504)&3)return 2;
+ for(unsigned h=0;h<8;++h){g15DcWr(0x8F034+4*h,0x00030100U);g15DcWr(0x8F004+4*h,0);} // tratadores fora
+ for(unsigned i=0;i<arrsize(g15AdlsDmc);++i)g15DcWr(0x80000+4*i,g15AdlsDmc[i]);
+ for(unsigned i=0;i<arrsize(g15AdlsDmc);++i)if(g15DcRd(0x80000+4*i)!=g15AdlsDmc[i])return 3;
+ for(unsigned i=0;i<arrsize(g15AdlsDmcMmio);++i)g15DcWr(g15AdlsDmcMmio[i][0],g15AdlsDmcMmio[i][1]);
+ g15DcWr(0x45520,g15DcRd(0x45520)|3U);          // DC_STATE_DEBUG: MASK_CORES | MASK_MEMORY_UP
+ g15DcWr(0x46434,g15DcRd(0x46434)|0x0F000000U); // Wa_14011508470 (tgl, rkl, adl-s)
+ return 0;
+}
+// Pode rodar em qualquer contexto (so registradores): tira o DC6, desliga o PSR na fonte e espera o estado ocioso.
+static void g15PsrSourceOff(unsigned cause) {
+ if(!g15PsrLock)return;
+ __sync_fetch_and_add(&g15PsrGen,1);
+ if(!__sync_bool_compare_and_swap(&g15PsrOn,1,0))return;
+ g15DcDisarm();
+ const uint32_t v=g15PsrR(0x60800);
+ if(v!=~0U && (v&0x80000000U))g15PsrW(0x60800,v&~0x80000000U);
+ for(unsigned t=0;t<500 && (g15PsrR(0x60840)&0xE0000000U);++t)IODelay(100);
+ if(__sync_lock_test_and_set(&g15PsrPm,0)){const uint32_t pm=g15PsrR(0x70030);if(pm!=~0U)g15PsrW(0x70030,pm&~0x00100000U);}
+ if(__sync_lock_test_and_set(&g15PsrAuxHeld,0)){const uint32_t pw=g15PsrR(0x45444);if(pw!=~0U)g15PsrW(0x45444,pw&~2U);}
+ if(cause<8)g15PsrOffs[cause]++;
+}
+static void g15PsrLeave(unsigned cause) {
+ if(!g15PsrLock)return;
+ if(g15PsrCall)thread_call_cancel(g15PsrCall);
+ if(g15DcCall)thread_call_cancel(g15DcCall);
+ g15PsrSourceOff(cause);
+}
+static bool g15PsrAux(bool write,uint32_t addr,uint8_t *data,uint32_t n) {
+ uint32_t buf[4]={};
+ if(n>sizeof(buf))return false;
+ const uint32_t pw=g15PsrR(0x45444);
+ if(pw!=~0U && !(pw&1)){g15PsrW(0x45444,pw|2);for(unsigned t=0;t<100 && !(g15PsrR(0x45444)&1);++t)IODelay(10);}
+ if(write)memcpy(buf,data,n);
+ const auto fn=reinterpret_cast<uint32_t (*)(void *,uint32_t,void *,uint32_t)>(write?g15Psr.auxWr:g15Psr.auxRd);
+ const uint32_t r=fn(g15Psr.port,addr,buf,n);
+ if(!write && !r)memcpy(data,buf,n);
+ return !r;
+}
+static bool g15PsrPanelOn() {
+ const uint32_t tc=g15PsrR(0x70008),ddi=g15PsrR(0x64000),pp=g15PsrR(0xC7200);
+ return tc!=~0U && (tc&0x80000000U) && (ddi&0x80000000U) && (pp&0x80000000U);
+}
+// Contexto de thread (AUX). falha: 1 painel/pipe desligado, 2 PSR ja ligado por outro, 3 AUX, 4 painel sem PSR,
+// 5 escrita do DPCD 0x170, 6 saida pedida no meio.
+static void g15PsrArmLocked() {
+ const uint32_t mode=g15PsrMode;
+ if(!(mode&1) || g15PsrOn || !g15Psr.ctl || !g15Psr.port || !g15Psr.rd || !g15Psr.wr || !g15Psr.auxRd || !g15Psr.auxWr)return;
+ const uint32_t gen=g15PsrGen;
+ g15PsrFail=0;
+ if(!g15PsrPanelOn()){g15PsrFail=1;return;}
+ const uint32_t ctl=g15PsrR(0x60800);
+ if((ctl&0x80000000U) || (g15PsrR(0x60900)&0x80000000U)){g15PsrFail=2;return;}
+ uint8_t caps[2]={},rev=0,lanes=0;
+ if(!g15PsrAux(false,0x70,caps,2)){g15PsrFail=3;return;}
+ g15PsrAux(false,0x700,&rev,1);g15PsrAux(false,0x2,&lanes,1);
+ g15PsrCaps[0]=caps[0];g15PsrCaps[1]=caps[1];g15PsrCaps[2]=rev;
+ if(!caps[0]){g15PsrFail=4;return;}
+ const bool standby=mode&8;
+ uint8_t cfg=standby?0x07:0x05,d0=1; // ENABLE | CRC_VERIFICATION (| MAIN_LINK_ACTIVE)
+ if(!g15PsrAux(true,0x170,&cfg,1)){g15PsrFail=5;return;}
+ g15PsrAux(true,0x600,&d0,1);
+ if(gen!=g15PsrGen){g15PsrFail=6;return;}
+ { // energia do AUX A pedida ate a saida (a Apple a desliga ao fim de cada transacao)
+  const uint32_t pw=g15PsrR(0x45444);
+  if(pw!=~0U && !(pw&2)){g15PsrAuxHeld=1;g15PsrW(0x45444,pw|2);}
+  for(unsigned t=0;t<100 && !(g15PsrR(0x45444)&1);++t)IODelay(10);
+ }
+ g15PsrW(0x60320,0x08020700U); // cabecalho do VSC SDP do PSR1 (rev 2, 8 bytes), igual ao i915 e a Apple
+ for(unsigned k=1;k<9;++k)g15PsrW(0x60320+4*k,0);
+ g15PsrW(0x60200,g15PsrR(0x60200)|0x00100000U);
+ g15PsrW(0x60860,0x1E000000U); // PSR_MASK: MAX_SLEEP | LPSP | MEMUP | HPD
+ g15PsrW(0x60814,g15PsrR(0x60814)|7U);g15PsrW(0x60818,7U); // sem interrupcoes do PSR; limpa as pendentes
+ if(mode&2){const uint32_t pm=g15PsrR(0x70030);if(pm!=~0U && !(pm&0x00100000U)){g15PsrPm=1;g15PsrW(0x70030,pm|0x00100000U);}}
+ uint32_t idle=(mode>>8)&0xF;if(!idle)idle=6;
+ uint32_t v=(ctl&0x20000000U)|0x80000000U|(0x1FU<<20)|(1U<<10)|(2U<<8)|(3U<<6)|(2U<<4)|idle;
+ if(lanes&0x40)v|=1U<<11; // TP1 + TP3
+ if(standby)v|=1U<<27;
+ if(mode&16)v|=1U<<12;
+ g15PsrW(0x60800,v);
+ g15PsrOn=1;g15PsrArms++;
+ // (12/11) So com o DMC do ADL-S carregado (debug.g15dmc=1): com o da Apple o pipe perde o estado ao sair do DC5 (panic).
+ if((mode&4) && g15DcBase && g15DcSpin && g15DcCall && g15DcHooks==3 && !g15DcBad && g15DcRd(0x80000)==g15AdlsDmc[0]) { // DC por software
+  g15DcState=(mode&32)?1:2;g15DcLast=mach_absolute_time();g15DcArmed=1;g15DcSchedule(300);
+ }
+ if(gen!=g15PsrGen){g15PsrFail=6;g15PsrSourceOff(7);}
+}
+static void g15PsrReport(const char *why) {
+ SYSLOG("igfx","G15PSR %s modo=0x%x ligado=%u dc=%u falha=%u caps=%02x/%02x edp=%02x CTL=%08x",why,g15PsrMode,g15PsrOn,g15DcOn,
+  g15PsrFail,g15PsrCaps[0],g15PsrCaps[1],g15PsrCaps[2],(g15Psr.ctl && g15Psr.rd)?g15PsrR(0x60800):0);
+}
+static void g15PsrTimer(thread_call_param_t,thread_call_param_t) {
+ IOLockLock(g15PsrLock);g15PsrArmLocked();IOLockUnlock(g15PsrLock);
+ g15PsrReport("armar");
+}
+static void g15PsrCapture(void *ctl,void *port,mach_vm_address_t rd,mach_vm_address_t wr,mach_vm_address_t auxRd,
+ mach_vm_address_t auxWr,mach_vm_address_t dcOn,mach_vm_address_t dcOff) {
+ if(!g15PsrLock || !g15PsrCall)return;
+ { // MMIO direto para o DC por software: base em acesso+0x50 (WriteRegister32 da Apple); so vale se conferir
+  auto acc=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(ctl)+0xC40);
+  auto base=acc?*reinterpret_cast<volatile uint8_t **>(acc+0x50):nullptr;
+  const auto rdf=reinterpret_cast<uint32_t (*)(void *,unsigned long)>(rd);
+  if(base && rd && *reinterpret_cast<volatile uint32_t *>(base+0x70008)==rdf(acc,0x70008) &&
+     *reinterpret_cast<volatile uint32_t *>(base+0x6000C)==rdf(acc,0x6000C) && rdf(acc,0x6000C) && rdf(acc,0x6000C)!=~0U)g15DcBase=base;
+ }
+ g15Psr.ctl=ctl;g15Psr.port=port;g15Psr.rd=rd;g15Psr.wr=wr;g15Psr.auxRd=auxRd;g15Psr.auxWr=auxWr;g15Psr.dcOn=dcOn;g15Psr.dcOff=dcOff;
+ if(!(g15PsrMode&1))return;
+ uint64_t dl;clock_interval_to_deadline(3000,1000000,&dl);thread_call_enter_delayed(g15PsrCall,dl);
+}
+static int g15PsrSysctlMode SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ int v=static_cast<int>(g15PsrMode);
+ const int e=sysctl_handle_int(oidp,&v,0,req);
+ if(e || !req->newptr)return e;
+ thread_call_cancel(g15PsrCall);if(g15DcCall)thread_call_cancel(g15DcCall);
+ IOLockLock(g15PsrLock);
+ g15PsrSourceOff(6);
+ const bool ready=g15Psr.ctl && g15Psr.port && g15Psr.rd && g15Psr.wr && g15Psr.auxWr;
+ if(ready && g15PsrPanelOn()){uint8_t z=0;g15PsrAux(true,0x170,&z,1);}
+ g15PsrMode=static_cast<uint32_t>(v);
+ g15PsrArmLocked();
+ IOLockUnlock(g15PsrLock);
+ g15PsrReport("sysctl");
+ return 0;
+}
+static int g15PsrSysctlInfo SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;(void)oidp;
+ char buf[1200];int n;
+ IOLockLock(g15PsrLock);
+ if(!g15Psr.ctl || !g15Psr.rd)n=snprintf(buf,sizeof(buf),"modo=0x%x sem controlador (falta um modeset do eDP)",g15PsrMode);
+ else {
+  static const uint32_t regs[]={0x60800,0x60840,0x60844,0x60818,0x60860,0x60900,0x70030,0x70008,0x45504,0x101084,0x101088,
+   0x8F074,0x80000,0x45444,0x44404,0x4440C,0x46070};
+  uint32_t r[arrsize(regs)];
+  for(unsigned k=0;k<arrsize(regs);++k)r[k]=g15PsrR(regs[k]);
+  auto c=static_cast<uint8_t *>(g15Psr.ctl);
+  n=snprintf(buf,sizeof(buf),"modo=0x%x on=%u dc=%u falha=%u arms=%u offs=%u/%u/%u/%u/%u/%u/%u caps=%02x/%02x edp=%02x CTL=%08x "
+   "ST=%08x PERF=%08x IIR=%08x MASK=%08x PSR2=%08x PIPEMISC=%08x TRANSCONF=%08x DC=%08x dc5=%u dc6=%u DMC=%08x/%08x "
+   "AUXPW=%08x DEIMR=%08x DEIER=%08x CDPLL=%08x b48=%u c24=%d",g15PsrMode,g15PsrOn,g15DcOn,g15PsrFail,g15PsrArms,
+   g15PsrOffs[1],g15PsrOffs[2],g15PsrOffs[3],g15PsrOffs[4],g15PsrOffs[5],g15PsrOffs[6],g15PsrOffs[7],g15PsrCaps[0],
+   g15PsrCaps[1],g15PsrCaps[2],r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7],r[8],r[9],r[10],r[11],r[12],r[13],r[14],r[15],r[16],
+   *reinterpret_cast<uint32_t *>(c+0xB48),*reinterpret_cast<int32_t *>(c+0xC24));
+ }
+ if(n>0 && n<static_cast<int>(sizeof(buf))-260)n+=snprintf(buf+n,sizeof(buf)-n," | dcsw arm=%u on=%u bad=%u st=%u ganchos=%u base=%u "
+  "blocks=%u allows=%u mis=%u [%x:%08x>%08x %x:%08x>%08x] espera=%u dmc=%d p0=%08x",g15DcArmed,g15DcOn,g15DcBad,g15DcState,g15DcHooks,
+  g15DcBase!=nullptr,g15DcBlocks,g15DcAllows,g15DcMis,g15DcMisLog[0],g15DcMisLog[1],g15DcMisLog[2],g15DcMisLog[3],g15DcMisLog[4],
+  g15DcMisLog[5],g15DcWaitMax,g15DmcResult,g15DcBase?g15DcRd(0x80000):0);
+ if(n>0 && n<static_cast<int>(sizeof(buf))-160)n+=snprintf(buf+n,sizeof(buf)-n," | vbl chute=%u esperas=%u chutes=%u frm=%u quem=%x:%u %x:%u %x:%u %x:%u",
+  g15VblKick,g15VblWaits,g15VblKicks,(g15Psr.ctl && g15Psr.rd)?g15PsrR(0x70040):0,g15VblWho[0],g15VblWhoN[0],g15VblWho[1],g15VblWhoN[1],
+  g15VblWho[2],g15VblWhoN[2],g15VblWho[3],g15VblWhoN[3]);
+ if(n>0 && n<static_cast<int>(sizeof(buf))-160)n+=snprintf(buf+n,sizeof(buf)-n," acordou=%u pulou=%u st_chute=%u,%u,%u,%u,%u,%u,%u st_pulo=%u,%u,%u,%u,%u,%u,%u",
+  g15VblWoke,g15VblSkips,g15VblStIn[1],g15VblStIn[2],g15VblStIn[3],g15VblStIn[4],g15VblStIn[5],g15VblStIn[6],g15VblStIn[7],
+  g15VblStOut[0],g15VblStOut[1],g15VblStOut[2],g15VblStOut[3],g15VblStOut[4],g15VblStOut[5],g15VblStOut[6]);
+ IOLockUnlock(g15PsrLock);
+ if(n<0)n=0;if(n>=static_cast<int>(sizeof(buf)))n=sizeof(buf)-1;
+ return SYSCTL_OUT(req,buf,n+1);
+}
+static int g15PsrSysctlSink SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;(void)oidp;
+ char buf[160];int n;
+ IOLockLock(g15PsrLock);
+ if(!g15Psr.ctl || !g15Psr.port || !g15Psr.rd || !g15Psr.wr || !g15Psr.auxRd || !g15PsrPanelOn())
+  n=snprintf(buf,sizeof(buf),"sem painel ativo");
+ else {
+  uint8_t a[2]={},rev=0,cfg=0,err=0,st=0,lanes=0,ls[4]={};
+  const bool ok=g15PsrAux(false,0x70,a,2);g15PsrAux(false,0x202,ls,4);
+  g15PsrAux(false,0x700,&rev,1);g15PsrAux(false,0x170,&cfg,1);g15PsrAux(false,0x2006,&err,1);g15PsrAux(false,0x2008,&st,1);
+  g15PsrAux(false,0x2,&lanes,1);
+  n=snprintf(buf,sizeof(buf),"aux=%u psr_cap=%02x/%02x edp_rev=%02x cfg170=%02x err2006=%02x st2008=%02x lanes02=%02x "
+   "link202=%02x/%02x/%02x/%02x",ok,a[0],a[1],rev,cfg,err,st,lanes,ls[0],ls[1],ls[2],ls[3]);
+ }
+ IOLockUnlock(g15PsrLock);
+ if(n<0)n=0;if(n>=static_cast<int>(sizeof(buf)))n=sizeof(buf)-1;
+ return SYSCTL_OUT(req,buf,n+1);
+}
+static int g15PsrSysctlReg SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;(void)oidp;
+ if(req->newptr) {
+  int a=0;const int e=SYSCTL_IN(req,&a,sizeof(a));if(e)return e;
+  if(a>=0 && a<0x200000 && !(a&3))g15PsrPeek=static_cast<uint32_t>(a);
+ }
+ int v=(g15Psr.ctl && g15Psr.rd)?static_cast<int>(g15PsrR(g15PsrPeek)):-1;
+ return SYSCTL_OUT(req,&v,sizeof(v));
+}
+// debug.g15dpcd=<endereco> escolhe; a leitura devolve 4 bytes do DPCD (-1 = AUX falhou).
+static int g15PsrSysctlDpcd SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;(void)oidp;
+ if(req->newptr) {
+  int a=0;const int e=SYSCTL_IN(req,&a,sizeof(a));if(e)return e;
+  if(a>=0 && a<0x100000)g15PsrDpcd=static_cast<uint32_t>(a);
+  return 0;
+ }
+ int v=-1;
+ IOLockLock(g15PsrLock);
+ if(g15Psr.ctl && g15Psr.port && g15Psr.rd && g15Psr.wr && g15Psr.auxRd && g15PsrPanelOn()) {
+  uint8_t b[4]={};
+  if(g15PsrAux(false,g15PsrDpcd,b,4))v=static_cast<int>(b[0]|(b[1]<<8)|(b[2]<<16)|(uint32_t(b[3])<<24));
+ }
+ IOLockUnlock(g15PsrLock);
+ return SYSCTL_OUT(req,&v,sizeof(v));
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15dpcd,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15PsrSysctlDpcd,"I","");
+// debug.g15dmc=1 carrega o DMC do ADL-S (PSR desligado); a leitura devolve a 1a palavra do programa em 0x80000.
+static int g15PsrSysctlDmc SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;(void)oidp;
+ if(req->newptr) {
+  int a=0;const int e=SYSCTL_IN(req,&a,sizeof(a));if(e)return e;
+  if(a==1 && g15DcSpin) {
+   IOLockLock(g15PsrLock);
+   const IOInterruptState is=IOSimpleLockLockDisableInterrupt(g15DcSpin);
+   g15DmcResult=g15DmcLoad();
+   IOSimpleLockUnlockEnableInterrupt(g15DcSpin,is);
+   IOLockUnlock(g15PsrLock);
+  }
+  return 0;
+ }
+ int v=g15DcBase?static_cast<int>(g15DcRd(0x80000)):-1;
+ return SYSCTL_OUT(req,&v,sizeof(v));
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15dmc,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15PsrSysctlDmc,"I","");
+SYSCTL_PROC(_debug,OID_AUTO,g15psr,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15PsrSysctlMode,"I","");
+SYSCTL_PROC(_debug,OID_AUTO,g15psr_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15PsrSysctlInfo,"A","");
+SYSCTL_PROC(_debug,OID_AUTO,g15psr_sink,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15PsrSysctlSink,"A","");
+SYSCTL_PROC(_debug,OID_AUTO,g15reg,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15PsrSysctlReg,"I","");
+static void g15PsrInit(uint32_t mode) {
+ if(g15PsrLock)return;
+ auto lock=IOLockAlloc();g15PsrCall=thread_call_allocate(g15PsrTimer,nullptr);
+ if(!lock || !g15PsrCall)return;
+ g15DcSpin=IOSimpleLockAlloc();g15DcCall=thread_call_allocate(g15DcTimer,nullptr);
+ g15PsrMode=mode;g15PsrLock=lock;
+ sysctl_register_oid(&sysctl__debug_g15dmc);
+ sysctl_register_oid(&sysctl__debug_g15psr);sysctl_register_oid(&sysctl__debug_g15psr_info);
+ sysctl_register_oid(&sysctl__debug_g15psr_sink);sysctl_register_oid(&sysctl__debug_g15reg);sysctl_register_oid(&sysctl__debug_g15dpcd);
+ SYSLOG("igfx","G15PSR pronto modo=0x%x",mode);
+}
+
+// G15 (17/11): mux de tela PS8461E (docs/GMUX-G15.md, no repositorio hackintosh-g15). O mux devolve o painel a UHD
+// sem HPD (como o Windows exige do mux), entao nada aqui percebe a volta e a imagem fica parada ate um modeset.
+//   sysctl debug.g15edp_recover=1   (sem sudo) chama o AppleIntelFramebuffer::recoverDPLink() da propria Apple no FB do
+//   eDP (location "0"), no workloop dele: disableDisplay + hwSetMode no mesmo modo + RestoreTransactions. E o caminho
+//   da Apple para "Link loss occurred" (connectionHandleDisplayPortEvent), o equivalente ao reprobe() do i915 e ao
+//   PostSwitchTo do Windows. Leitura: 0 = nunca pedido; senao 1000 + pedidos (e -1 sem o simbolo, -2 sem o FB).
+static mach_vm_address_t g15RecoverDPLinkFn=0;
+static int g15MuxCount=0;
+static IOReturn g15MuxRecoverAction(OSObject *o,void *,void *,void *,void *) {
+ reinterpret_cast<void (*)(void *)>(g15RecoverDPLinkFn)(o);
+ return kIOReturnSuccess;
+}
+static IOService *g15MuxEdpFb() {
+ auto m=IOService::serviceMatching("AppleIntelFramebuffer");
+ auto it=m?IOService::getMatchingServices(m):nullptr;
+ OSSafeReleaseNULL(m);
+ IOService *fb=nullptr;
+ while(it && !fb){
+  auto sv=OSDynamicCast(IOService,it->getNextObject());
+  if(!sv)break;
+  const char *l=sv->getLocation();
+  if(l && !strcmp(l,"0")){fb=sv;fb->retain();}
+ }
+ OSSafeReleaseNULL(it);
+ return fb;
+}
+static int g15MuxSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ int v=g15MuxCount;
+ const int e=sysctl_handle_int(oidp,&v,0,req);
+ if(e || !req->newptr)return e;
+ if(!g15RecoverDPLinkFn){g15MuxCount=-1;return ENOENT;}
+ auto fb=g15MuxEdpFb();
+ if(!fb){g15MuxCount=-2;return ENOENT;}
+ auto wl=fb->getWorkLoop();
+ const IOReturn r=wl?wl->runAction(g15MuxRecoverAction,fb):g15MuxRecoverAction(fb,nullptr,nullptr,nullptr,nullptr);
+ fb->release();
+ g15MuxCount=(g15MuxCount>=1000?g15MuxCount:1000)+1;
+ SYSLOG("igfx","G15MUX recoverDPLink no FB0 (workloop %d) r=0x%x pedidos=%d",wl?1:0,r,g15MuxCount-1000);
+ return 0;
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15edp_recover,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15MuxSysctl,"I","");
+__attribute__((noinline)) static void g15MuxBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ g15RecoverDPLinkFn=patcher.solveSymbol(index,"__ZN21AppleIntelFramebuffer13recoverDPLinkEv",address,size);
+ patcher.clearError();
+ sysctl_register_oid(&sysctl__debug_g15edp_recover);
+ IORegistryEntry::getRegistryRoot()->setProperty("G15MuxRecover",g15RecoverDPLinkFn!=0);
 }
 
 // Native DPCD records exclude EDID transactions, which otherwise exhaust the
@@ -3994,6 +5092,10 @@ extern "C" __attribute__((naked, used)) void tglGuCDMAWriteBridge() {
 		"jmpq *_tglGuCDMAWriteResume(%rip)\n");
 }
 
+// RPLS_MEMORY_IMPLEMENTATION_BEGIN
+#include "kern_rpls_memory.inc.hpp"
+// RPLS_MEMORY_IMPLEMENTATION_END
+
 void XE::init() {
     callbackXE = this;
     // Register notifications before Lilu closes registration. Actual family
@@ -4006,6 +5108,14 @@ void XE::init() {
 void XE::selectProfile(const XELP::Profile &profile) {
     xeProfile=profile;
     tglGT2Detected=profile.admitted() && !profile.overridden() && XELP::tigerLakeGT2Device(profile.identity);
+    // RPLS_MEMORY_PROFILE_BEGIN
+    rplsMemoryAdmitted=RPLSMemory::admitted(profile.identity,profile.revision,
+        profile.admitted() && !profile.overridden() &&
+        XELP::displayAdapter(profile.family)==XELP::DisplayAdapter::ADLS &&
+        XELP::kernelOS(version)==XELP::OS::Tahoe);
+    rplsMemoryRequested=rplsMemoryAdmitted && !checkKernelArgument("-wex-rpls-ggtt-compat-off") &&
+        !checkKernelArgument("-wex-noaccel") && !checkKernelArgument("-wex-tgl-off");
+    // RPLS_MEMORY_PROFILE_END
     display12SmallGTDetected=profile.admitted() && XELP::display12SmallGT(profile.gt);
     adlsDisplaySelected=profile.admitted() && XELP::displayAdapter(profile.family)==XELP::DisplayAdapter::ADLS;
     adlnNativeRCSProfileRequested=false;
@@ -4505,6 +5615,14 @@ void XE::xelpLoadDisplayPool(IOService *provider) {
     }
 }
 
+// SLPC (04/12): registro dos sysctls do governador/GuC 70 separado do pmNotify (com -wex-g15-guc70-slpc o pmNotify nao e
+// trocado e os sysctls sumiam).
+static void g15RegSysctls() {
+ static bool done=false; if(done)return; done=true;
+ sysctl_register_oid(&sysctl__debug_g15pcode_info);   // 9B.4: os do GuC 70 (pg, g70*, msr, ocmbox) estao no XeGuC
+ sysctl_register_oid(&sysctl__debug_g15gtgov);sysctl_register_oid(&sysctl__debug_g15gtgov_info);
+}
+
 bool XE::xelpInstallHostRPS(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
     const char *symbol="__ZN31AppleIntelFramebufferController8pmNotifyEjjPyPj";
     const uint8_t stub[] {0x55,0x48,0x89,0xE5,0x48,0xFF,0x05,0x99,0x1B,0x0C,0,0xB8,0xC7,0x02,0,0xE0,0x5D,0xC3};
@@ -4515,10 +5633,24 @@ bool XE::xelpInstallHostRPS(KernelPatcher &patcher,size_t index,mach_vm_address_
         KernelPatcher::RouteRequest route(symbol,tglHostPMNotify,tglOriginalPMNotify);
         ready=patcher.routeMultiple(index,&route,1,address,size);patcher.clearError();
     }
+    if(ready) {   // G15 #176: governador pela atividade (ligado por padrao)
+        char arg[8];
+        if(PE_parse_boot_argn("-wex-g15-gtgov-off",arg,sizeof(arg)))g15GtGov=0;
+        g15RegSysctls();
+    }
     return ready;
 }
 
 void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
+	// Console geometry handed over by boot.efi (boot_args.Video, immutable, read only). Plane coherence adopts the
+	// GOP plane only if pitch, size, depth and graphics mode agree with it.
+	if (auto pe = reinterpret_cast<PE_state_t *>(patcher.solveSymbol(KernelPatcher::KernelID, "_PE_state"))) {
+		if (auto args = static_cast<boot_args *>(pe->bootArgs))
+			adlsBootVideo = {args->Video.v_display, args->Video.v_rowBytes, args->Video.v_width,
+				args->Video.v_height, args->Video.v_depth, false};
+	}
+	patcher.clearError();
+	adlsBootVideo.verbose = checkKernelArgument("-v");
 	// This must precede tglLoadHDMIWiring, tglPrepareMMIOUC and TGL FIA reads.
 	auto physicalGPU = OSDynamicCast(IOPCIDevice, info->videoBuiltin);
 	selectProfile(XELP::deviceProfile(physicalGPU));
@@ -12219,9 +13351,13 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			const uint8_t objectSelectorFind[] {0xC7,0x80,0xE0,0x20,0,0,0,0x40,0,0x40};
 			const uint8_t objectSelectorReplace[] {0xC7,0x80,0xE0,0x20,0,0,0,0,0,0x40};
 			auto selectorSite=reinterpret_cast<uint8_t *>(address+0x25189);
+			// G15 GuC 70 v8h23 (03/12): no modo GuC volta a preempcao por objeto da Apple (20EC[0]=1, 2580[0]=1, 20E0[14]
+			// por contexto); o FF DOP (20EC[1]) e o FF_MODE2 da WEX continuam. -wex-g15-guc70-wexobj volta ao da WEX.
+			const bool g15AppleObj=g15Arg("-wex-g15-guc70") && !checkKernelArgument("-wex-g15-guc70-wexobj");
+			IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70AppleObjPreempt",g15AppleObj);
 			bool selectorOK=objectPreemptOK && !memcmp(selectorSite,objectSelectorFind,sizeof(objectSelectorFind));
 			patcher.clearError();
-			if(selectorOK) {
+			if(selectorOK && !g15AppleObj) {
 				KernelPatcher::LookupPatch patch {currentGraphics,objectSelectorFind,objectSelectorReplace,sizeof(objectSelectorFind),1};
 				patcher.applyLookupPatch(&patch,selectorSite,sizeof(objectSelectorFind)+1);
 				selectorOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(selectorSite,objectSelectorReplace,sizeof(objectSelectorReplace));
@@ -12231,7 +13367,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// to r135's10000 before it also feeds2580. Do not alter compute mode.
 			// The replaced MMIO read was overwritten by the following MOV immediate.
 			const uint8_t ffDopFind[] {0x8B,0x90,0xEC,0x20,0,0,0xBA,0,0,1,0,0x89,0x90,0xEC,0x20,0,0};
-			const uint8_t ffDopReplace[] {0xBA,2,0,3,0,0x89,0x90,0xEC,0x20,0,0,0xBA,0,0,1,0,0x90};
+			uint8_t ffDopReplace[] {0xBA,2,0,3,0,0x89,0x90,0xEC,0x20,0,0,0xBA,0,0,1,0,0x90};
+			if(g15AppleObj){ffDopReplace[1]=3;ffDopReplace[12]=1;} // v8h23: 20EC=0x00030003, 2580 com 0x00010001 (bit0 da Apple)
 			auto ffDopSite=reinterpret_cast<uint8_t *>(address+0x25166);
 			bool ffDopOK=selectorOK && !memcmp(ffDopSite,ffDopFind,sizeof(ffDopFind));
 			patcher.clearError();
@@ -12538,6 +13675,10 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			patcher.clearError();
 			const bool gucOK = patcher.routeMultiple(index, gucRequests, arrsize(gucRequests), address, size);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLGuCDiagnosticRouted", gucOK);
+			// 9B.4 (05/12): o GuC 70 (troca, ADS, CTB, envio, recuperacao, repouso, SLPC/GuCRC/PG) mudou para o XeGuC.kext;
+			// aqui so fica o lote de contexto (0x20E0, 0x2580, 0x20D8, ARB), ligado pelos mesmos boot-args.
+			g15Guc70On=g15Arg("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware") &&
+			           g15Arg("-wex-g15-guc70");
 			// Guard every byte of the replaced straight-line write block; resume
 			// before its first branch. Never relocate a branch or kernel wait call.
 			const uint8_t dmaWrites[] {0x44,0x89,0xAF,0x10,0xC3,0,0,0x44,0x89,0xBF,0,0xC3,0,0,
@@ -12914,6 +14055,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			patcher.clearError();
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLCPSColorPipeReady",cpsOK);
+			g15FbResBoot(patcher,index,address,size); // G15 #131: console do GOP descrito LINEAR
 			// Linux Gen12 Wa_18022495364: an INDIRECT_CTX cache invalidation,
 			// distinct from ring PIPE_CONTROL. Keep the per-context batch intact.
 			bool contextCacheOK=!contextCacheRequested;
@@ -12976,6 +14118,9 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			if(auto live=OSSerializer::forTarget(nullptr,tglCPSSerialize)) {
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLCPSColorPipeLive",live);live->release();
+			}
+			if(auto live=OSSerializer::forTarget(nullptr,g15CtxWaSerialize)) {
+				IORegistryEntry::getRegistryRoot()->setProperty("G15CtxWaLive",live);live->release();
 			}
 			if(auto live=OSSerializer::forTarget(nullptr,tglEarlyReadSerialize)) {
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLEarlyReadLive",live);live->release();
@@ -13043,7 +14188,11 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
               {semSpace,tglSemaphoreSpace},
               {semCommand,tglSemaphoreCommand,tglOrigSemaphoreCommand}
              };
-             semaphoreTLBOK=patcher.routeMultiple(index,routes,arrsize(routes),address,size);
+             // G15 GuC 70 v8h23 (03/12): no modo GuC o SEMAPHORE_WAIT da senha fica nativo (sem a reserva extra de TLB);
+             // o TLB do BCS/video com o pre-parser (como o Linux) continua. -wex-g15-guc70-wexsem volta a rota.
+             const bool g15NativeSem=g15Arg("-wex-g15-guc70") && !checkKernelArgument("-wex-g15-guc70-wexsem");
+             IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70NativeSemaphore",g15NativeSem);
+             semaphoreTLBOK=patcher.routeMultiple(index,routes,g15NativeSem?2:arrsize(routes),address,size);
             }
             patcher.clearError();
             IORegistryEntry::getRegistryRoot()->setProperty("TGLSemaphoreTLBReady",semaphoreTLBOK);
@@ -13161,7 +14310,11 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// accelerator rejected before either native lifecycle callback.
 			const bool resourcesReady=(!tglGT2Detected || tglGT2Ready) &&
 				(!display12SmallGTDetected || display12SmallGTReady);
-			tglAcceleratorReady = resourcesReady && surfaceABIReady && adlnObserved && skuReady && urbReady && videoRoutingReady && ccsReady && hizReady && heapDepthReady && blitCopyReady && pushWaitReady && ccsPSReady && ggttOK && observed && ok && gucOK && dmaWriteOK && hostOK && scratchOK && blitInitOK && tglMMIOUCReady && copyOK && auxAlignOK && iosCCSOK && ffModeOK && cpsOK && flushOK && tlbPreparserOK && semaphoreTLBOK && hangOK && recoveryOK && completionCacheOK && contextCacheOK;
+			// RPLS_MEMORY_INSTALL_BEGIN
+			rplsMemoryInstall(patcher,index,address,size,currentGraphics);
+			// RPLS_MEMORY_INSTALL_END
+			tglAcceleratorReady = resourcesReady && surfaceABIReady && adlnObserved && skuReady && urbReady && videoRoutingReady && ccsReady && hizReady && heapDepthReady && blitCopyReady && pushWaitReady && ccsPSReady && ggttOK && observed && ok && gucOK && dmaWriteOK && hostOK && scratchOK && blitInitOK && tglMMIOUCReady && copyOK && auxAlignOK && iosCCSOK && ffModeOK && cpsOK && flushOK && tlbPreparserOK && semaphoreTLBOK && hangOK && recoveryOK && completionCacheOK &&
+                (!rplsMemoryRequested || RPLSMemory::ready(rplsMemoryReceipt));
 			// r201: resource/copy diagnostics are absent, not admission requirements.
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLResourceDiagnosticsRemoved",true);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLAcceleratorAdmissionReady", tglAcceleratorReady);
@@ -13556,6 +14709,46 @@ bool XE::processFramebufferDonorRuntime(KernelPatcher &patcher,size_t index,mach
  return framebufferDonorRuntimeReady;
 }
 
+// G15 (05/12): blocos G15 do processKextFull numa funcao propria; o 0.8.7 limita o quadro de pilha (6144 bytes).
+__attribute__((noinline)) void XE::g15AdlsFbBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+    // G15 (03/11): o GOP do RPL-S/HX deixa o CDCLK em 172,8 MHz (decimal 0x158), fora da tabela do
+    // probeCDClockFrequency (307,2/312/552/556,8/648/652,8 MHz): o probe devolve 0 ("Wrong CD clock frequency 0x0
+    // set by EFI") e o display fica sem relogio (tela preta com o modeset completo). Como o sanitizeCDClockFrequency
+    // do WhateverGreen/NootedGreen: desliga o CDCLK e reprograma o PLL (652,8 MHz) antes do probe.
+    {
+     adlsDisableCDClock=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN31AppleIntelFramebufferController14disableCDClockEv",address,size);
+     adlsSetCDClock=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN31AppleIntelFramebufferController19setCDClockFrequencyEy",address,size);
+     patcher.clearError();
+     bool cdReady=adlsDisableCDClock && adlsSetCDClock && orgTGLRegisterRead;
+     if(cdReady) {
+      KernelPatcher::RouteRequest route("__ZN31AppleIntelFramebufferController21probeCDClockFrequencyEv",wrapADLSCDClockProbe,orgADLSCDClockProbe);
+      cdReady=patcher.routeMultiple(index,&route,1,address,size);patcher.clearError();
+     }
+     IORegistryEntry::getRegistryRoot()->setProperty("G15ADLSCDClockFixReady",cdReady);
+    }
+    // G15 (09/11): no despertar que passa por Doze -> Wake o modeset completo vai direto ao treino do link sem ligar o
+    // painel (o prepareToEnterSleep o desligou e o LightUpEDP, que o liga, nao e chamado): AUX "Time out", link nao
+    // treina, sem imagem (teste 14). Depois de um repouso, se o PP_STATUS diz painel desligado, liga pelo
+    // hwSetPanelPower(1) da Apple antes do hwSetMode.
+    {
+     adlsPanelPowerFn=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN31AppleIntelFramebufferController15hwSetPanelPowerEj",address,size);
+     adlsDC6On=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN31AppleIntelFramebufferController11enableHWDC6Ev",address,size);
+     adlsDC6Off=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN31AppleIntelFramebufferController12disableHWDC6Ev",address,size);
+     g15PsrBoot(patcher,index,address,size,orgTGLFastRegisterWrite!=0); // G15 PSR: so com o boot-arg wexg15psr
+     g15MuxBoot(patcher,index,address,size); // G15 mux PS8461E: sysctl debug.g15edp_recover (recoverDPLink da Apple)
+     g15PcBoot(patcher,index,address,size,orgTGLRegisterWrite); // G15 #131 passo 1: par do doador antes de cada flip
+     g15XtBoot(); // G15 #131 (22/11): console regravado no layout X na tomada do painel
+     g15MeBoot(patcher,index,address,size); // G15 (25/11): registro das chamadas ao Intel ME (FairPlay/VAME)
+     patcher.clearError();
+     bool smReady=adlsPanelPowerFn && orgTGLRegisterRead;
+     if(smReady) {
+      KernelPatcher::RouteRequest route("__ZN31AppleIntelFramebufferController9hwSetModeEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2",wrapADLSSetMode,orgADLSSetMode);
+      smReady=patcher.routeMultiple(index,&route,1,address,size);patcher.clearError();
+     }
+     IORegistryEntry::getRegistryRoot()->setProperty("G15ADLSSetModeReady",smReady);
+    }
+}
+
 bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
 	if (adlnRequested || adlnDetected) {
 		if (!adlnDetected || !adlnNativeRequested || !adlnNativeReady || !tglActive ||
@@ -13602,12 +14795,18 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
    }
    // Diagnostic A/B: omit only r285's host frequency callback; retain HiZ and GUI fixes.
    // Default behavior is unchanged. Remove the argument to restore frequency control.
-   if(tglAcceleratorRequested && checkKernelArgument("-disablegfxfirmware") &&
+   // G15 GuC 70 etapa 6 v4 (29/11): no modo firmware o pmNotify da Apple tambem e o stub Unsupported e ninguem pede
+   // frequencia: a GT ficava em RPn (300 MHz) com carga (Geekbench parado no compute). O mesmo governador do host serve
+   // (ocupacao pelo contador do RC6). -wex-g15-guc70-norps volta ao stub.
+   if(tglAcceleratorRequested && (checkKernelArgument("-disablegfxfirmware") ||
+      (g15Arg("-wex-g15-guc70") && !checkKernelArgument("-wex-g15-guc70-norps") &&
+       !g15Arg("-wex-g15-guc70-slpc"))) &&   // SLPC (04/12): frequencia do GuC, pmNotify fica no stub
       !checkKernelArgument("-wex-no-host-rps")) {
     const bool ready=xelpInstallHostRPS(patcher,index,address,size);
     IORegistryEntry::getRegistryRoot()->setProperty("TGLHostRPSReady",ready);
     patcher.clearError();
    }
+   if(g15Arg("-wex-g15-guc70"))g15RegSysctls();   // SLPC (04/12): sysctls mesmo sem o pmNotify trocado
 
 			tglConnectionImage = address;
 			tglConnectionImageSize = size;
@@ -13746,11 +14945,11 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				patcher.clearError();
 				
 				KernelPatcher::RouteRequest gen11[] {
-						{"__ZN31AppleIntelFramebufferController18hwInitializeCStateEv", Gen11::callback->hwInitializeCState, Gen11::callback->ohwInitializeCState},
-						{"__ZN31AppleIntelFramebufferController20hwConfigureCustomAUXEb", Gen11::callback->hwConfigureCustomAUX, Gen11::callback->ohwConfigureCustomAUX},
-						};
-						patcher.routeMultiple(index, gen11, arrsize(gen11), address, size);
-						patcher.clearError();
+										{"__ZN31AppleIntelFramebufferController18hwInitializeCStateEv", Gen11::callback->hwInitializeCState, Gen11::callback->ohwInitializeCState},
+										{"__ZN31AppleIntelFramebufferController20hwConfigureCustomAUXEb", Gen11::callback->hwConfigureCustomAUX, Gen11::callback->ohwConfigureCustomAUX},
+										};
+										patcher.routeMultiple(index, gen11, arrsize(gen11), address, size);
+										patcher.clearError();
 				
 			}
 
@@ -13763,7 +14962,7 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGHDCP1ObservationsRouted", routed);
 				patcher.clearError();
 			}
-			if (checkKernelArgument("-disablegfxfirmware")) {
+			if (g15DisplayFwGate()) {
 				KernelPatcher::RouteRequest irq[] {
 					{"__ZN31AppleIntelFramebufferController18hwEnableInterruptsEv",wrapTGLFBEnableIRQ,orgTGLFBEnableIRQ},
 					{"__ZN31AppleIntelFramebufferController13setupWorkLoopEP10IOWorkLoop",wrapTGLFBSetupIRQ,orgTGLFBSetupIRQ}
@@ -13940,6 +15139,10 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
                 IORegistryEntry::getRegistryRoot()->setProperty("ADLSPortInitReady",adlsPortInitReady);
                 patcher.clearError();
             }
+			if(adlsDisplaySelected) {
+				adlsPlaneLock=IOSimpleLockAlloc();
+				adlsPlaneCoherenceEnabled=adlsPlaneLock && checkKernelArgument("-wex-g15-131") && !checkKernelArgument("-wex-g15-plane-coherence-off"); // 14/11: o passo 1 do gupaixao repetiu o logo por mais tempo aqui: so com -wex-g15-131
+			}
 			{
 				KernelPatcher::RouteRequest routes[] {
 					{"__ZN17AppleIntelPortHAL14enableComboPhyEv", wrapTGLEnableCombo, orgTGLEnableCombo},
@@ -14469,6 +15672,7 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
      adlsPowerReady=patcher.routeMultiple(index,&route,1,address,size);patcher.clearError();
     }
     IORegistryEntry::getRegistryRoot()->setProperty("ADLSLanePowerReady",adlsPowerReady);
+    g15AdlsFbBoot(patcher,index,address,size); // G15: CDCLK do GOP e painel no despertar (fora daqui pela pilha do 0.8.7)
     // Native startup remains closed if any required ADL-S adapter is absent.
     const auto contract=XELP::DisplayContract::adls(display12Available(),adlsWiring.dp!=0,adlsWiring.panel!=0);
     adlsDisplayHooksReady=contract.ready();
@@ -14915,22 +16119,38 @@ uint32_t XE::wrapTGLPanelTiming(void *controller) {
 
 // ADL-S native PWM panel adapter. The panel lifecycle remains synchronous
 // and donor-owned; only its period, polarity and duty arithmetic are replaced.
+// G15 (03/11): passo em que o alvo do PWM do painel falha (0 = passou), para o registro G15ADLSBacklightStep.
+static uint32_t g15PWMStep=0;
+// G15 (03/11): se o adaptador de PWM do WEX recusa o painel, o brilho cai no caminho nativo da Apple com o filtro do
+// NootedGreen/WhateverGreen (BacklightRegistersFix) em wrapTGLRegisterWrite: 0xC8254 fica com o periodo do hardware
+// (96000 no G15, o mesmo do i915) e o duty 0xC8258 e reescalado de periodo da Apple para o do hardware, com piso
+// wexblmin (padrao 4900 = 13/255, o minimo do painel na VBT). Sem a Apple gravar o periodo, wexblmax (padrao 17777).
+static uint32_t g15BlHw=0,g15BlApple=0,g15BlIn=0,g15BlOut=0,g15BlWrites=0;
+static bool g15BlNative=false,g15BlBypass=false;
+// G15 (09/11 noite): pedido de brilho em andamento (0..65535), usado pelo filtro para calcular o duty sem a conta da Apple.
+static volatile uint32_t g15BlReq=0;static volatile bool g15BlReqActive=false;
 bool XE::adlsPanelPWMTarget(void *controller,void *&access,void *&power) {
  auto s=callbackXE;auto c=static_cast<uint8_t *>(controller);access=power=nullptr;
- if(!s->adlsDisplaySelected || XELP::displayAdapter(s->xeProfile.family)!=XELP::DisplayAdapter::ADLS || !s->adlsPanelPWMReady || !s->tglActive || !c || c!=s->tglObservationController ||
-    !s->tglTCNativeFunctions.complete() || *s->tglTCNativeFunctions.controllerSlot!=controller ||
-    !XELP::PanelPower::nativePPS0(s->firmwarePorts,s->xeProfile.family) || c[0x918] ||
-    *reinterpret_cast<void **>(c+0xD0) || *reinterpret_cast<void **>(c+0xD40)!=s->tglPlatformCopy ||
-    !s->orgTGLRegisterRead || !s->orgTGLRegisterWrite)return false;
+ uint32_t &st=g15PWMStep;st=1;
+ if(!s->adlsDisplaySelected || XELP::displayAdapter(s->xeProfile.family)!=XELP::DisplayAdapter::ADLS || !s->adlsPanelPWMReady || !s->tglActive)return false;
+ st=2;if(!c || c!=s->tglObservationController)return false;
+ st=3;if(!s->tglTCNativeFunctions.complete() || *s->tglTCNativeFunctions.controllerSlot!=controller)return false;
+ st=4;if(!XELP::PanelPower::nativePPS0(s->firmwarePorts,s->xeProfile.family))return false;
+ st=5;if(c[0x918])return false;
+ st=6;if(*reinterpret_cast<void **>(c+0xD0))return false;
+ st=7;if(*reinterpret_cast<void **>(c+0xD40)!=s->tglPlatformCopy)return false;
+ st=8;if(!s->orgTGLRegisterRead || !s->orgTGLRegisterWrite)return false;
  // Native resetSoftwareState starts at mode0. The bound panel record and
  // access owner already identify PPS/PWM before LightUpEDP sets mode1.
  auto port=static_cast<uint8_t *>(s->tglTCNativeFunctions.portByDDI(0));
- if(!port || port[0x117] || *reinterpret_cast<uint32_t *>(port+0x550)>1 || !s->adlsWiring.boundPanel(s->tglPlatformCopy,*reinterpret_cast<uint32_t **>(port+0x548)))return false;
+ st=9;if(!port || port[0x117])return false;
+ st=10;if(*reinterpret_cast<uint32_t *>(port+0x550)>1)return false;  // 0.8.3: aceita o mode0 (antes so 1)
+ st=11;if(!s->adlsWiring.boundPanel(s->tglPlatformCopy,*reinterpret_cast<uint32_t **>(port+0x548)))return false;
  auto a=*reinterpret_cast<uint8_t **>(c+0xC40);auto p=*reinterpret_cast<uint8_t **>(c+0xC8);
- if(!a || !p || *reinterpret_cast<void **>(p+0x10)!=controller || p[0x18] ||
-    *reinterpret_cast<void **>(p+0x78)!=a || *reinterpret_cast<void **>(port+0x578)!=a ||
-    !*reinterpret_cast<void **>(a+0x50) || *reinterpret_cast<uint32_t *>(a+0x60)<0xC825C)return false;
- access=a;power=p;return true;
+ st=12;if(!a || !p || *reinterpret_cast<void **>(p+0x10)!=controller || p[0x18])return false;
+ st=13;if(*reinterpret_cast<void **>(p+0x78)!=a || *reinterpret_cast<void **>(port+0x578)!=a)return false;
+ st=14;if(!*reinterpret_cast<void **>(a+0x50) || *reinterpret_cast<uint32_t *>(a+0x60)<0xC825C)return false;
+ st=0;access=a;power=p;return true;
 }
 bool XE::adlsCapturePanelPWM(void *controller) {
  auto s=callbackXE;void *access,*power;
@@ -14942,37 +16162,108 @@ bool XE::adlsCapturePanelPWM(void *controller) {
  if(wells!=~0U && fuse!=~0U && (wells&1) && (fuse&0x01000000)) {
   const auto period=read(0xC8254),control=read(0xC8250);
   const auto &p=s->firmwarePorts.panel;
-  s->adlsPanelPWM=XELP::PanelPWM::select(period,control,period?0:read(0xC2014),p.pwmHz,p.activeLowPWM);
+  const auto strap=period?0:read(0xC2014);
+  s->adlsPanelPWM=XELP::PanelPWM::select(period,control,strap,p.pwmHz,p.activeLowPWM);
+  uint32_t cap[]={1,wells,fuse,period,control,strap,p.pwmHz,p.activeLowPWM,s->adlsPanelPWM.period};
+  IORegistryEntry::getRegistryRoot()->setProperty("G15ADLSBacklightCapture",cap,sizeof(cap));
+ } else {
+  uint32_t cap[]={2,wells,fuse};
+  IORegistryEntry::getRegistryRoot()->setProperty("G15ADLSBacklightCapture",cap,sizeof(cap));
  }
  f.putPG(power,1);return s->adlsPanelPWM.valid();
 }
 uint32_t XE::wrapADLSLightUpEDP(void *controller,void *fb,void *path,const void *timing) {
  auto s=callbackXE;
  if(s->display13FramebufferRequested && s->adlnOutputWiring.panel && !display13PanelCapture(controller))return kIOReturnNotReady;
+ // G15 (08/11): no G15 a captura do PWM falha sempre (fusivel 0x42000 = 0x8C000000, bit 24 zerado) e o LightUpEDP
+ // devolvia kIOReturnNotReady: no boot isso nao aparece (o GOP deixa o painel aceso e so ha modeset parcial), mas no
+ // despertar do repouso o modeset completo chama o LightUpEDP e falhava com 0xe00002d8 (tela preta). Agora, sem a
+ // captura, o painel acende pelo caminho nativo da Apple com o periodo do PWM lido do hardware (0xC8254), como o brilho.
+ // Registro: G15ADLSLightUp = {chamadas, captura ok, periodo usado, resultado, 12 registradores (ver abaixo), 0xE60, 0x6A15}.
+ static uint32_t lightCalls=0;uint32_t lrec[18]={++lightCalls,0,0,0,0};
  if(s->adlsDisplaySelected && s->adlsWiring.panel) {
-  if(!adlsCapturePanelPWM(controller))return kIOReturnNotReady;
-  *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller)+0xE60)=s->adlsPanelPWM.period;
+  if(adlsCapturePanelPWM(controller)) {
+   lrec[1]=1;lrec[2]=s->adlsPanelPWM.period;
+   *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller)+0xE60)=s->adlsPanelPWM.period;
+  } else {
+   void *access,*power;
+   if(adlsPanelPWMTarget(controller,access,power)) {
+    auto &f=s->tglTCNativeFunctions;f.getPG(power,1);
+    const auto period=FunctionCast(wrapTGLRegisterRead,s->orgTGLRegisterRead)(access,0xC8254);
+    f.putPG(power,1);
+    if(period && period!=~0U) {lrec[2]=period;*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller)+0xE60)=period;}
+   }
+  }
  }
  const auto result=FunctionCast(wrapADLSLightUpEDP,s->orgADLSLightUpEDP)(controller,fb,path,timing);
+ lrec[3]=result;
+ {
+  void *access,*power;
+  if(s->adlsDisplaySelected && adlsPanelPWMTarget(controller,access,power)) {
+   // G15 (08/11): depois do LightUpEDP: PP_STATUS, PP_CONTROL, PWM ctl/periodo/duty, DDI_BUF_CTL_A, TRANS_DDI_FUNC_CTL_A,
+   // TRANSCONF_A, PLANE_CTL_1_A, DC_STATE_EN, PWR_WELL_CTL2, CDCLK_CTL, e o 0xE60 (periodo da Apple) do controlador.
+   static const uint32_t regs[]={0xC7200,0xC7204,0xC8250,0xC8254,0xC8258,0x64000,0x60400,0x70008,0x70180,0x45504,0x45404,0x46000};
+   auto &f=s->tglTCNativeFunctions;f.getPG(power,1);
+   for(unsigned i=0;i<arrsize(regs);++i)lrec[4+i]=FunctionCast(wrapTGLRegisterRead,s->orgTGLRegisterRead)(access,regs[i]);
+   f.putPG(power,1);
+   lrec[16]=*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller)+0xE60);
+   lrec[17]=0x6A15;  // marca do formato
+  }
+  IORegistryEntry::getRegistryRoot()->setProperty("G15ADLSLightUp",lrec,sizeof(lrec));
+ }
  if(s->display13FramebufferRequested && !display13PanelHealthy())return kIOReturnNotReady;
  return result;
 }
+static void g15PublishSleep();
 uint32_t XE::wrapADLSPanelBacklight(void *controller,uint32_t brightness) {
+ g15PublishSleep();
  auto s=callbackXE;
  if(s->display13FramebufferRequested && s->adlnOutputWiring.panel)return display13PanelBrightness(controller,brightness);
  if(!s->adlsDisplaySelected || !s->adlsWiring.panel)
   return FunctionCast(wrapADLSPanelBacklight,s->orgADLSPanelBacklight)(controller,brightness);
- void *access,*power;uint32_t duty;
- if(!adlsCapturePanelPWM(controller) || !adlsPanelPWMTarget(controller,access,power) ||
-    !s->adlsPanelPWM.duty(brightness,duty))return kIOReturnNotReady;
+ void *access,*power;uint32_t duty=0;
+ // G15 (03/11): registro de cada pedido de brilho (o slider nao mudava nada): pedido, captura, alvo, duty, periodo,
+ // polaridade, poços/fusivel e o que ficou no 0xC8258/0xC8254/0xC8250 depois.
+ static uint32_t calls=0;uint32_t rec[12]={2,++calls,brightness,0,0,0,0,s->adlsPanelPWM.period,s->adlsPanelPWM.polarity,0,0,0};
+ const bool captured=adlsCapturePanelPWM(controller);rec[3]=captured|(g15PWMStep<<8);
+ const bool target=captured && adlsPanelPWMTarget(controller,access,power);rec[4]=target;
+ const bool dutyOK=target && s->adlsPanelPWM.duty(brightness,duty);rec[5]=dutyOK;rec[6]=duty;rec[7]=s->adlsPanelPWM.period;
+ if(!dutyOK) {
+  rec[0]=4;g15BlNative=true;  // 4 = caminho nativo da Apple com o filtro do brilho
+  IORegistryEntry::getRegistryRoot()->setProperty("G15ADLSBacklight",rec,sizeof(rec));
+  g15BlReq=brightness;g15BlReqActive=true;
+  const auto r=FunctionCast(wrapADLSPanelBacklight,s->orgADLSPanelBacklight)(controller,brightness);
+  g15BlReqActive=false;
+  uint32_t nat[]={g15BlWrites,g15BlHw,g15BlApple,g15BlIn,g15BlOut,r};
+  IORegistryEntry::getRegistryRoot()->setProperty("G15ADLSBacklightNative",nat,sizeof(nat));
+  return r;
+ }
  auto &f=s->tglTCNativeFunctions;f.getPG(power,1);
  const auto wells=FunctionCast(wrapTGLRegisterRead,s->orgTGLRegisterRead)(access,0x45404);
  const auto fuse=FunctionCast(wrapTGLRegisterRead,s->orgTGLRegisterRead)(access,0x42000);
  const bool ready=wells!=~0U && fuse!=~0U && (wells&1) && (fuse&0x01000000);
- if(ready) {
-  wrapTGLRegisterWrite(access,0xC8258,duty);
-  *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller)+0xE58)=brightness;
+ if(!ready && s->adlsWiring.panel) {
+  // G15 (09/11 noite): depois de um modeset completo a captura do PWM passa (o fusivel 0x42000 le 0x8F000000 nessa
+  // hora), mas nos pedidos seguintes ele volta a 0x8C000000 (bit 24 zerado) e este caminho recusava TODO pedido
+  // (rec[0]=3, NotReady): o brilho parava de mudar. Sem o fusivel, vai para o caminho nativo com o filtro, como antes.
+  f.putPG(power,1);
+  rec[0]=5;rec[9]=fuse;g15BlNative=true;
+  IORegistryEntry::getRegistryRoot()->setProperty("G15ADLSBacklight",rec,sizeof(rec));
+  g15BlReq=brightness;g15BlReqActive=true;
+  const auto r=FunctionCast(wrapADLSPanelBacklight,s->orgADLSPanelBacklight)(controller,brightness);
+  g15BlReqActive=false;
+  uint32_t nat[]={g15BlWrites,g15BlHw,g15BlApple,g15BlIn,g15BlOut,r};
+  IORegistryEntry::getRegistryRoot()->setProperty("G15ADLSBacklightNative",nat,sizeof(nat));
+  return r;
  }
+ if(ready) {
+  g15BlBypass=true;wrapTGLRegisterWrite(access,0xC8258,duty);g15BlBypass=false;
+  *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller)+0xE58)=brightness;
+  rec[9]=FunctionCast(wrapTGLRegisterRead,s->orgTGLRegisterRead)(access,0xC8258);
+  rec[10]=FunctionCast(wrapTGLRegisterRead,s->orgTGLRegisterRead)(access,0xC8254);
+  rec[11]=FunctionCast(wrapTGLRegisterRead,s->orgTGLRegisterRead)(access,0xC8250);
+ } else rec[0]=3;
+ IORegistryEntry::getRegistryRoot()->setProperty("G15ADLSBacklight",rec,sizeof(rec));
  f.putPG(power,1);return ready?0:kIOReturnNotReady;
 }
 void XE::wrapADLSPanelPWMEnable(void *access) {
@@ -14980,7 +16271,18 @@ void XE::wrapADLSPanelPWMEnable(void *access) {
  if(s->display13FramebufferRequested){display13PanelPWMEnable(access);return;}uint32_t value=0x80000000;
  if(s->adlsDisplaySelected && s->adlsWiring.panel) {
   void *expected,*power;
-  if(!s->adlsPanelPWM.valid() || !adlsPanelPWMTarget(s->tglObservationController,expected,power) || access!=expected)return;
+  if(!s->adlsPanelPWM.valid()) {
+   // G15 (08/11): a captura do PWM falha sempre no G15 (fusivel 0x42000 bit 24) e aqui saia sem escrever nada. No boot o
+   // GOP deixa o PWM ligado, mas no despertar do repouso o 0xC8250 volta zerado (teste 7: PP_STATUS ligado, DDI/pipe/
+   // plano ativos, 0xC8250=0): tela sem luz de fundo. Faz a escrita que a Apple faria, com a polaridade da VBT.
+   static uint32_t g15Enable=0;g15Enable++;
+   if(s->firmwarePorts.panel.activeLowPWM)value|=1U<<29;
+   wrapTGLRegisterWrite(access,0xC8250,value);
+   uint32_t rec[]={g15Enable,value,wrapTGLRegisterRead(access,0xC8250)};
+   IORegistryEntry::getRegistryRoot()->setProperty("G15ADLSPWMEnable",rec,sizeof(rec));
+   return;
+  }
+  if(!adlsPanelPWMTarget(s->tglObservationController,expected,power) || access!=expected)return;
   value|=s->adlsPanelPWM.polarity;
  }
  wrapTGLRegisterWrite(access,0xC8250,value);
@@ -15311,9 +16613,26 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
 
  if(!adlsPrepareBoot(provider))return false;
 
+ // G15 (28/11, sched4): sem -disablegfxfirmware o framebuffer le GFMPPFM (Info.plist = 2) e liga a gerencia de
+ // energia pelo GuC (accelWillLoadGuC/doPMWork espera fGucOnline). No teste, deixar 0 como com a flag, com ou sem
+ // acelerador (-wex-noaccel separa o display do GuC).
+ if (g15Arg("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware")) {
+  auto old=OSDynamicCast(OSDictionary,that->getProperty("FeatureControl"));
+  auto features=old ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(1);
+  auto zero=OSNumber::withNumber(0ULL,32);
+  const bool ok=features && zero && features->setObject("GFMPPFM",zero) && that->setProperty("FeatureControl",features);
+  OSSafeReleaseNULL(zero);OSSafeReleaseNULL(features);
+  IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4FBGFMPPFM",ok);
+  SYSLOG("igfx","G15 sched4: FB GFMPPFM=0 %s, acelerador %s",ok?"ok":"FALHOU",callbackXE->tglAcceleratorRequested?"pedido":"desligado");
+ }
  // r88: use the native provider-workloop mode so IRQ registration does not
  // depend on a WindowServer framebuffer open after accelerator startup.
- if (callbackXE->tglAcceleratorRequested && checkKernelArgument("-disablegfxfirmware")) {
+ // G15 (28/11, v7): o ThreadingMode volta a ser so do modo host. A v5 (sem acelerador, sem este bloco) bootou;
+ // v4/v6 (com ele) travaram logo depois de "TGL framebuffer start entered".
+ // G15 (29/11): aquelas v4/v6 tinham o GuC v33 recusado (a trava pode nao ter sido deste bloco). No sched4 o boot trava
+ // logo apos a "piscada" da tomada do framebuffer; -wex-g15-sched4-fbthread liga o ThreadingMode 0 tambem no modo GuC.
+ const bool g15FbThread=g15Arg("-wex-g15-sched4") && checkKernelArgument("-wex-g15-sched4-fbthread");
+ if (callbackXE->tglAcceleratorRequested && (checkKernelArgument("-disablegfxfirmware") || g15FbThread)) {
   auto old=OSDynamicCast(OSDictionary,that->getProperty("FeatureControl"));
   auto features=old ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(1);
   auto mode=OSNumber::withNumber(0ULL,32);
@@ -15321,13 +16640,15 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
    features->setObject("ThreadingMode",mode) && that->setProperty("FeatureControl",features);
   OSSafeReleaseNULL(mode);OSSafeReleaseNULL(features);
   that->setProperty("TGLHostProviderWorkLoopSelected",ok);
+  if (g15FbThread) {IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4FBThread",ok);
+   SYSLOG("igfx","G15 sched4: FB ThreadingMode=0 %s",ok?"ok":"FALHOU");}
   if (!ok) return false;
  }
  // A reused controller address must not inherit another start's PPS snapshot.
  callbackXE->tglPanelTimingBIOSValid=false;
  callbackXE->adlsPanelPWM={};
 	callbackXE->tglObservationController = that;
- if (checkKernelArgument("-disablegfxfirmware")) {
+ if (g15DisplayFwGate()) {
   auto live=OSSerializer::forTarget(nullptr,tglIRQLiveSerialize);
   if (live) {IORegistryEntry::getRegistryRoot()->setProperty("TGLIRQLive",live);live->release();}
   auto vm=OSSerializer::forTarget(nullptr,tglVMSerialize);
@@ -15341,6 +16662,7 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
  tglRecordStartOrder(4,that,9,0,0,result);
 	tglFBIRQPublish();
 	IORegistryEntry::getRegistryRoot()->setProperty("TGLFramebufferStartResult", result);
+	__atomic_store_n(&g15FbStartDone,true,__ATOMIC_RELEASE);
  // Inspect the actual donor BAR map after framebuffer startup. This does
  // not change mapping attributes, page tables, registers or accelerator state.
  const bool venturaInspection=(XELP::kernelOS(version)==XELP::OS::Ventura);
@@ -15452,6 +16774,29 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 		that->setProperty("Development",copy);copy->release();
 		pci->setProperty("N97NativeStartAllowed",true);
 	}
+	// G15 (28/11, docs/GUC-APPLE.md no projeto): teste do escalonador 4 da Apple = GuC da INTEL v33.0.3 embutido
+	// (__KmGen12TGLGuCBinary, IGScheduler4/IGHardwareGuC, CCS na classe compute do GuC). O padrao sem
+	// -disablegfxfirmware e o 3 (GuC da Apple, Gen11). So grava Development/GraphicsSchedulerSelect = 4 antes do start;
+	// nada mais do WEX muda. Exige boot SEM -disablegfxfirmware (com ele o driver forca o 5 e isto nao roda).
+	// Registro: G15Sched4 = Requested/NoDevelopment/HostForced. Se o firmware falhar, o driver cai no host sozinho
+	// (SchedulerFallbackOnFirmwareFail = 1), mas sem os ganchos de host do WEX.
+	if (g15Arg("-wex-g15-sched4")) {
+		const char *state="HostForced";
+		if (!checkKernelArgument("-disablegfxfirmware")) {
+			auto dev=OSDynamicCast(OSDictionary,that->getProperty("Development"));
+			auto copy=dev ? OSDictionary::withDictionary(dev) : nullptr;
+			auto num=OSNumber::withNumber(4ULL,32);
+			if (copy && num) {
+				copy->setObject("GraphicsSchedulerSelect",num);
+				that->setProperty("Development",copy);
+				state="Requested";
+			} else state="NoDevelopment";
+			OSSafeReleaseNULL(num);OSSafeReleaseNULL(copy);
+		}
+		IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4",state);
+		SYSLOG("igfx","G15 sched4: %s",state);
+	}
+
 	// The current kernel personality uses 0x1080040, rejected by AppleGVA before
 	// AVD_CreateAVDAccelerator. The paired TGL VA donor returns 0x1080080.
 	// Align this registry identity only; keep the real PCI ID and TGL bundle.
@@ -15467,6 +16812,23 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 	if (!that->getProperty("IOGVAHEVCDecode") &&
 	    OSDynamicCast(OSDictionary, that->getProperty("IOGVAHEVCDecodeCapabilities")))
 		that->setProperty("IOGVAHEVCDecode", "2");
+
+	// G15 (25/11, VP9 fase 1): o AppleGVAVPXDecoder.bundle so registra os decodificadores vp09/qvp9 com hardware se o
+	// IORegistry tiver IOGVAXDecode (os kexts ICL/KBL da Apple publicam "2"). O driver de video TGL ainda NAO tem o
+	// contexto VP9 (tipo 0x1000): este anuncio serve so para testar o caminho AppleGVA -> driver. Desligado por padrao.
+	if (checkKernelArgument("-wex-g15-vp9") && !that->getProperty("IOGVAXDecode"))
+		that->setProperty("IOGVAXDecode", "2");
+
+	// G15 (28/11, v11): no modo GuC o motor de video (VCS, stampIdx 3) nunca conclui (gpu_stamp=0) e a recuperacao
+	// derruba o sistema depois do login. No teste, tirar o video por hardware (AppleGVA nao acha o acelerador).
+	// -wex-g15-sched4-video mantem.
+	if (g15Arg("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware") &&
+	    checkKernelArgument("-wex-g15-sched4-novideo")) {
+		static const char *gva[] {"IOGVABGRAEnc","IOGVACodec","IOGVAHEVCDecode","IOGVAHEVCDecodeCapabilities",
+			"IOGVAHEVCEncodeCapabilities","IOGVAScaler","IOGVAXDecode","IOVARendererID"};
+		for (auto k:gva) that->removeProperty(k);
+		IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4NoVideo",true);
+	}
 
 	if (!tglBlitScratchSize || (*tglBlitScratchSize!=0xD240 && *tglBlitScratchSize!=0xE000)) {
 		SYSLOG("igfx", "TGL blit scratch parameter mismatch");
@@ -15489,6 +16851,13 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
   }
 	}
 	tglObserveAccelerator(that, 2, false, 0, reinterpret_cast<uintptr_t>(provider));
+	if (g15Arg("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware") &&
+	    !checkKernelArgument("-wex-g15-sched4-noserial")) {
+		uint32_t ms=0;
+		while (!__atomic_load_n(&g15FbStartDone,__ATOMIC_ACQUIRE) && ms<30000) {IOSleep(20);ms+=20;}
+		IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4WaitFB",ms,32);
+		SYSLOG("igfx","G15 sched4: acelerador esperou o start do FB %u ms (%s)",ms,g15FbStartDone?"FB pronto":"TEMPO ESGOTADO");
+	}
 	SYSLOG("igfx", "TGL accelerator start entered");
 	bool result = FunctionCast(wrapTGLAcceleratorStart, callbackXE->orgTGLAcceleratorStart)(that, provider);
 	if (result) IORegistryEntry::getRegistryRoot()->setProperty("TGLIOSurfaceCCSAtStart",
@@ -15772,6 +17141,72 @@ void XE::wrapTGLAcceleratorStop(IOService *that,IOService *provider) {
  }
 }
 
+// G15 (28/11, v10): modo GuC (escalonador 4). (1) Os WAs de motor do G15GtWa so entram no caminho de host
+// (tglCSBInitialize); aqui sao gravados uma vez no fim do start, com forcewake proprio (-wex-g15-gtwa-off desliga).
+// (2) Captura do estado 5/15/30 s depois (RCS/BCS, GuC, interrupcoes) por IOLog, que fica no log unificado.
+static volatile uint8_t *g15GucMmio {};
+static thread_call_t g15GucDumpCall {};
+static uint32_t g15GucDumpN {};
+static bool g15FwRender(volatile uint8_t *m,bool on) {
+ *reinterpret_cast<volatile uint32_t *>(m+0xA278)=on?0x00010001:0x00010000;
+ if(!on)return true;
+ for(unsigned i=0;i<500;++i){if(*reinterpret_cast<volatile uint32_t *>(m+0xD84)&1)return true;IODelay(100);}
+ return false;
+}
+static void g15GucApplyGtWa(volatile uint8_t *m) {
+ if(!m || checkKernelArgument("-wex-g15-gtwa-off"))return;
+ auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+ auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;(void)*reinterpret_cast<volatile uint32_t *>(m+a);};
+ const bool fw=g15FwRender(m,true);
+ const uint32_t ff=r(0x20A0); if(ff!=~0U)w(0x20A0,ff|(1U<<19));
+ const uint32_t sel=r(0xFDC); if(sel!=~0U)w(0xFDC,sel|0x80000000U);
+ w(0xE4F4,(1U<<24)|(1U<<8)); w(0xE48C,(1U<<25)|(1U<<9)); w(0xE18C,(1U<<31)|(1U<<15));
+ if(sel!=~0U)w(0xFDC,sel);
+ IOLog("G15 GuC: GtWa fw=%d 20A0=%08x E4F4=%08x E48C=%08x E18C=%08x\n",fw,r(0x20A0),r(0xE4F4),r(0xE48C),r(0xE18C));
+ {uint32_t g[5] {static_cast<uint32_t>(fw),r(0x20A0),r(0xE4F4),r(0xE48C),r(0xE18C)};
+  IORegistryEntry::getRegistryRoot()->setProperty("G15GucGtWa",g,sizeof(g));}
+ g15FwRender(m,false);
+}
+static void g15GucDump(thread_call_param_t,thread_call_param_t) {
+ auto m=g15GucMmio; if(!m)return;
+ auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+ const bool fw=g15FwRender(m,true);
+ const unsigned n=++g15GucDumpN;
+ IOLog("G15 GuC dump %u fw=%d GUC c000=%08x c180=%08x c184=%08x c188=%08x c18c=%08x | IRQ mstr=%08x dw0=%08x dw1=%08x gucen=%08x gucmask=%08x\n",
+  n,fw,r(0xC000),r(0xC180),r(0xC184),r(0xC188),r(0xC18C),r(0x190010),r(0x190018),r(0x19001C),r(0x190038),r(0x1900E8));
+ static const uint32_t bases[] {0x2000u,0x22000u};
+ for(uint32_t b: bases) {
+  IOLog("G15 GuC dump %u %s head=%08x tail=%08x ctl=%08x acthd=%08x ipehr=%08x ipeir=%08x instdone=%08x mimode=%08x bbstate=%08x els=%08x:%08x esr=%08x\n",
+   n,b==0x2000?"RCS":"BCS",r(b+0x34),r(b+0x30),r(b+0x3C),r(b+0x74),r(b+0x68),r(b+0x64),r(b+0x6C),r(b+0x9C),r(b+0x110),r(b+0x234),r(b+0x238),r(b+0xB8));
+ }
+ g15FwRender(m,false);
+ const uint32_t next[] {10000,15000};
+ if(n<=2){uint64_t dl;clock_interval_to_deadline(next[n-1],1000000,&dl);thread_call_enter_delayed(g15GucDumpCall,dl);}
+}
+static void g15GucStart(void *accel,uint32_t sched) {
+ if(sched!=4 || !accel)return;
+ g15GucMmio=*reinterpret_cast<volatile uint8_t **>(static_cast<uint8_t *>(accel)+0x1240);
+ g15GucApplyGtWa(g15GucMmio);
+ if(!g15GucDumpCall)g15GucDumpCall=thread_call_allocate(g15GucDump,nullptr);
+ if(g15GucDumpCall){uint64_t dl;clock_interval_to_deadline(5000,1000000,&dl);thread_call_enter_delayed(g15GucDumpCall,dl);}
+}
+
+// G15 (29/11): vigia do "muro do stage 4". Armado no fim do registerWithFramebufferController; se em 30 s o start do
+// acelerador nao chegou ao stage 5 (initHardwareStatusPageMemory), panica: distingue travamento mutuo (FB x acelerador;
+// o vigia roda) de trava dura (nem o vigia roda). -wex-g15-stage4-nowatch desliga.
+static uint32_t g15StageMax {};
+static thread_call_t g15Stage4Call {};
+static void g15Stage4Fire(thread_call_param_t,thread_call_param_t) {
+ if(__atomic_load_n(&g15StageMax,__ATOMIC_RELAXED)>=5)return;
+ panic("G15 sched4: start do acelerador parado 12 s depois do stage 4 (registerWithFramebufferController) -> travamento "
+  "mutuo FB x acelerador, nao trava dura");
+}
+static void g15Stage4WatchArm() {
+ if(g15Stage4Call || checkKernelArgument("-wex-g15-stage4-nowatch"))return;
+ g15Stage4Call=thread_call_allocate(g15Stage4Fire,nullptr);
+ if(g15Stage4Call){uint64_t dl;clock_interval_to_deadline(12,kSecondScale,&dl);thread_call_enter_delayed(g15Stage4Call,dl);}
+}
+
 // Separate bounded startup history: no private-object reads or additional MMIO.
 void XE::tglObserveAccelerator(IOService *that, uint32_t stage, bool done, uint64_t result, uint64_t detail) {
 	static uint32_t sequence {};
@@ -15786,6 +17221,24 @@ void XE::tglObserveAccelerator(IOService *that, uint32_t stage, bool done, uint6
 		IORegistryEntry::getRegistryRoot()->setProperty(key, r, sizeof(r));
 	}
 	SYSLOG("igfx", "TGL accel stage=%u done=%u result=%llx detail=%llx", stage, done, result, detail);
+	// G15 (28/11): no teste do escalonador 4, dizer na tela qual escalonador ficou (bits 23-25 de accel+0x1190:
+	// 3 GuC Apple, 4 GuC Intel, 5 host = caiu no host) e o GUC_STATUS (MMIO 0xC000; ukernel f0 = GuC pronto).
+	if (stage == 4 && done && g15Arg("-wex-g15-sched4")) {
+		auto a = reinterpret_cast<uint8_t *>(that);
+		const uint64_t flags = *reinterpret_cast<const uint64_t *>(a + 0x1190);
+		auto mmio = *reinterpret_cast<volatile uint8_t **>(a + 0x1240);
+		uint32_t st[3] {};
+		for (unsigned i = 0; mmio && i < 3; ++i) { st[i] = *reinterpret_cast<volatile uint32_t *>(mmio + 0xC000); IODelay(1000); }
+		const uint32_t sched = static_cast<uint32_t>((flags >> 23) & 7);
+		uint64_t rec[3] {sched, st[0], st[2]};
+		IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4End", rec, sizeof(rec));
+		SYSLOG("igfx", "G15 sched4 fim: escalonador=%u (4=GuC Intel, 5=host) GUC_STATUS=%08x/%08x/%08x ukernel=%02x bootrom=%02x",
+			sched, st[0], st[1], st[2], (st[2] >> 8) & 0xFF, st[2] & 0xFE);
+		IOLog("G15 sched4 fim: escalonador=%u GUC_STATUS=%08x ukernel=%02x\n", sched, st[2], (st[2] >> 8) & 0xFF);
+		g15GucStart(that, sched);
+		g15Stage4WatchArm();
+	}
+	if (stage >= 5) __atomic_store_n(&g15StageMax, stage, __ATOMIC_RELAXED);
 	if (callbackXE->adlnDetected)
 		IOLog("AlderLakeN native stage=%u done=%u result=%llx detail=%llx\n",stage,done,result,detail);
 }
@@ -16087,17 +17540,21 @@ void XE::wrapTGLHostIRQEnable(void *bridge) {
  tglFBIRQEnd(r,0);
 }
 
+static volatile uint64_t g15SWIrqN=0,g15HWIrqN=0; // G15 (11/11): batimentos do caminho de interrupcao da GT
 void XE::wrapTGLHostIRQProcess(void *bridge) {
+ ++g15HWIrqN;
  auto r=tglHostIRQBegin(0,bridge,0,0,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
  FunctionCast(wrapTGLHostIRQProcess,callbackXE->orgTGLHostIRQProcess)(bridge);
  tglHostIRQEnd(r);
 }
 void XE::wrapTGLHostIRQService(void *bridge,const uint64_t *bits) {
+ ++g15HWIrqN;
  auto r=tglHostIRQBegin(1,bridge,bits ? *bits : 0,0,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
  FunctionCast(wrapTGLHostIRQService,callbackXE->orgTGLHostIRQService)(bridge,bits);
  tglHostIRQEnd(r);
 }
 void XE::wrapTGLHostSWInterrupt(void *streamer,void *source,int count) {
+ ++g15SWIrqN;
  auto r=tglHostIRQBegin(2,streamer,reinterpret_cast<uintptr_t>(source),count,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
  FunctionCast(wrapTGLHostSWInterrupt,callbackXE->orgTGLHostSWInterrupt)(streamer,source,count);
  tglHostIRQEnd(r);
@@ -16219,6 +17676,35 @@ struct TGLCSBIO {
  }
 };
 
+// G15 (14/11, hang da UHD): workarounds de motor do i915 (rcs_engine_wa_init, tgl/rkl/adl-s) que o driver TGL da Apple nao
+// aplica nesta GPU (lidos no hardware: todos desligados). Sao correcoes de travamento/corrupcao do pipeline 3D; o hang de
+// 12/11 parou o RCS restaurando estado 3D. Gravados a cada tglCSBInitialize do RCS (antes da 1a submissao, no wake e na
+// reposicao depois de um reset da GPU), com forcewake dos 3 dominios e as escritas MCR em multicast (GEN8_MCR_SELECTOR
+// 0xFDC bit 31, como o intel_gt_mcr do i915 no Gen11/12), devolvendo o seletor depois.
+//   GEN7_FF_THREAD_MODE 0x20A0 |= bit 19 (GEN12_FF_TESSELATION_DOP_GATE_DISABLE)  Wa_14010919138 / Wa_18011464164
+//   GEN8_ROW_CHICKEN2   0xE4F4 masked bit 8 (GEN12_PUSH_CONST_DEREF_HOLD_DIS)       Wa_1409804808
+//   GEN9_ROW_CHICKEN4   0xE48C masked bit 9 (GEN12_DISABLE_TDL_PUSH)                 Wa_14010229206
+//   GEN10_SAMPLER_MODE  0xE18C masked bit 15 (ENABLE_SMALLPL)                        Wa_1406941453
+// Registro "G15GtWa" = {aplicacoes, 0x20A0, 0xE4F4, 0xE48C, 0xE18C lidos depois}. -wex-g15-gtwa-off desliga.
+static uint32_t g15GtWaStat[5]={};
+static void g15GtWa(TGLCSBIO &io) {
+ static int off=-1;if(off<0)off=checkKernelArgument("-wex-g15-gtwa-off");
+ if(off || io.engine!=0)return;
+ io.acquire();
+ auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(io.bar+a);};
+ auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(io.bar+a)=v;(void)*reinterpret_cast<volatile uint32_t *>(io.bar+a);};
+ const uint32_t ff=r(0x20A0);
+ if(ff!=~0U)w(0x20A0,ff|(1U<<19));
+ const uint32_t sel=r(0xFDC);
+ if(sel!=~0U)w(0xFDC,sel|0x80000000U);
+ w(0xE4F4,(1U<<24)|(1U<<8));
+ w(0xE48C,(1U<<25)|(1U<<9));
+ w(0xE18C,(1U<<31)|(1U<<15));
+ if(sel!=~0U)w(0xFDC,sel);
+ g15GtWaStat[0]++;g15GtWaStat[1]=r(0x20A0);g15GtWaStat[2]=r(0xE4F4);g15GtWaStat[3]=r(0xE48C);g15GtWaStat[4]=r(0xE18C);
+ IORegistryEntry::getRegistryRoot()->setProperty("G15GtWa",g15GtWaStat,sizeof(g15GtWaStat));
+}
+
 void tglCSBInitialize(void *streamer,uint32_t flags=0) {
  TGLCSBIO io(streamer,flags);auto &engine=tglCSBEngines[io.engine];
  // Called before the first submission, wake reset, or GPU-reset replay. Never
@@ -16227,6 +17713,7 @@ void tglCSBInitialize(void *streamer,uint32_t flags=0) {
  engine.modeAtInit=*reinterpret_cast<volatile uint32_t *>(io.bar+io.modeReg);
  *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)=engine.state.head;
  engine.hardwareReady=true;++engine.resets;
+ g15GtWa(io);
 }
 
 bool tglCSBModeSerialize(void *,void *,OSSerialize *serializer) {
@@ -16250,7 +17737,232 @@ bool tglCSBSerialize(void *,void *,OSSerialize *serializer) {
 }
 }
 
+// G15 (08/11): instrumentacao do repouso. Os panics do despertar (r113 EL-null / context-ID-mismatch) chegam com a pagina
+// de status da GPU invalida; para saber a ordem real, contam-se systemWillSleep/systemDidWake do IntelAccelerator,
+// o resetOnWake e os eventos de CSB desde o ultimo "vai dormir", e o panic sai com esses numeros (o que sobrevive).
+static mach_vm_address_t g15OrgWillSleep=0,g15OrgDidWake=0;
+static volatile uint32_t g15GpuAsleep=0;  // bit por motor (indice de tglCSBEngines)
+static volatile uint64_t g15CSBDropped=0,g15CSBStale=0,g15CSBFixed=0;
+static uint32_t g15StaleLog[8][8];static volatile uint32_t g15StaleN=0;
+// G15 (09/11): indice da lista ativa da Apple (streamer+0x50) e bit 0 do EXECLIST_STATUS por motor:
+// [0]=valido [1]=indice ao dormir [2]=EL_ST ao dormir [3]=indice no despertar (antes de restaurar) [4]=EL_ST no despertar
+static uint32_t g15ActiveIdx[6][5];
+static volatile uint64_t g15WillSleepN=0,g15DidWakeN=0,g15ResetWakeN=0,g15WillSleepT=0,g15DidWakeT=0,g15ResetWakeT=0,g15CSBSinceSleep=0,g15CSBSinceReset=0;
+static void g15SnapAll(unsigned phase);
+static void g15SaveActive();
+static mach_vm_address_t g15OrgCheckProgress=0;static uint32_t g15UnstickMask=0;
+// G15 (24/11, b00t0x/WhateverXe#200, gupaixao em #44): loop de reset com o motor PARADO. Depois de um hang real a Apple
+// fica com um stamp que ninguem mais escreve (o trabalho morreu no reset); o eventTimeout desse indice volta a cada ~5 s,
+// alterna GPURestartSkipped e reset real, e nunca acaba: video engasga a cada reset e o desmonte do app (contextStop ->
+// finishEvent -> waitForStamp) segura o IOAccel ate o watchdog do WindowServer (24/11 12:04). Regra: o MESMO indice com
+// eventTimeout 3 vezes seguidas (cada uma ate 15 s da anterior) e o anel do motor dele vazio pelo MMIO (HEAD == TAIL) nas
+// 3 -> conclui o stamp orfao e devolve "sem canal" (sem parar o motor nem GDRST). Mesmas excecoes do eventTimeout
+// original (faixa de stamps do display e simulacao). -wex-g15-stampban-off desliga. Registro G15StampBan e log G15-stampban.
+// 27/11: a conclusao deixou de ser o finishStamp (deadlock dentro da trava, panic fora dela; ver g15WrapEventTimeout) e
+// passou a ser a do caminho nativo de display: grava o valor enviado no slot (getStamps()+idx*64), sfence e
+// IntelAccelerator::signalStampUpdate. Ligado por padrao (sem isso o laco congela a maquina: 27/11 00:22, Safari);
+// -wex-g15-stampban-log so registra. Decisao em kern_g15_stampban.hpp (teste tests/g15_stampban.cpp).
+static mach_vm_address_t g15OrgEventTimeout=0,g15SignalStampUpdate=0,g15GetStamps=0;
+static const uint8_t *g15StampLUT=nullptr,*g15StampLUTSCI=nullptr;
+static bool g15StampBanOff=false;
+static bool g15StampBanLog=false;
+static bool g15BBDumpOff=false;
+static G15StampBan::Loop g15StampLoop[G15StampBan::Indices];
+static volatile uint32_t g15StampBanN=0,g15StampBanLastIdx=UINT32_MAX,g15StampBanLastType=0,g15StampBanSeen=0,g15StampBanLastSent=0;
+static void *g15WrapEventTimeout(void *em,int idx);
+// G15 (16/11): reset do CCS junto com o do RCS (ver g15WrapResetEngine).
+static mach_vm_address_t g15OrgResetEngine=0,g15GetDefaultReset=0,g15StreamerReset=0;static bool g15CcsResetOff=false;
+static volatile uint32_t g15CcsResetN=0;static bool g15WrapResetEngine(void *ring,void *ctx);
+static bool g15CcsSwReset=false;static struct {uint8_t *ring;unsigned n;uint32_t reg[16],val[16];bool masked[16];} g15PairSnap[2];
+static uint32_t g15RcuSnap[1+24];static uint32_t g15RcuSnap2[2+32];static bool g15GsyncOn=false;static volatile uint32_t g15GsyncN=0;static bool g15RcuSnapOk=false;static volatile uint32_t g15RcuFixN=0;
+static struct {uint32_t reg,val;uint8_t masked;} g15CcsSnap[16];static unsigned g15CcsSnapN=0;static uint8_t *g15CcsSnapRing=nullptr;static uint64_t g15CcsSnapT=0;
+static uint8_t *g15CcsItemCtx(uint8_t *st,unsigned list,unsigned j);static bool g15CcsOurs=false;static uint32_t g15CcsQuietMs=0;static uint32_t g15CcsQuietCheckMs=0;static uint64_t g15CcsQuietCheckT=0;
+static mach_vm_address_t g15CtxBeginReset=0,g15CtxEndReset=0,g15CtxUpdateTail=0,g15RingReset=0,g15RingStamp=0;
+static bool g15WrapCheckProgress(void *schedObj,uint32_t cs);
+static void g15HangSysctlRegister();
+// G15 (12/11): energia de render durante TODA a execucao no RCS. O 1o hang da UHD com registro (07:31:59) mostrou o ultimo
+// envio (S) sem nenhum evento de CSB depois: o hardware nunca carregou a lista (CSB parado, anel ocioso, "pode enviar" = 0
+// para sempre). O envio so segurava o forcewake de render em volta da escrita (solto logo depois) e os hangs comecaram em
+// 10/11 ~20:00, na hora em que o RC6 voltou (injetor do AGPM). Como o i915 (forcewake enquanto houver pedido em voo): o
+// 1o envio fica com a referencia e ela so e solta no ActiveToIdle com as listas vazias, no repouso ou num reset.
+// -wex-g15-execwake-off volta ao comportamento antigo. Contadores no G15-sched global (execwake=segura/pegou/soltou).
+static volatile uint32_t g15ExecWake=0;static int g15ExecWakeOff=-1;static uint8_t *g15ExecWakeOwner=nullptr;
+static uint64_t g15ExecWakeTakes=0,g15ExecWakeRels=0;
+static mach_vm_address_t g15HostSubmitOrg=0;static uint32_t g15LastSubmitFlags[6]={};
+// G15 (12/11 noite): o hang das 17:54 foi no BCS, motor sem essa protecao (pend=1 no HWSP sem interrupcao, anel parado
+// em 6a04/6ad0, ACK do GT = 0). Mesma regra para os motores 1..5, um bit por motor, com os 3 dominios (mascara 7, a
+// mesma do TGLCSBIO: no Gen12 o BCS fica no dominio GT e VCS/VECS nos de midia). -wex-g15-execwake-rcs deixa so o RCS.
+static volatile uint32_t g15ExecWakeMask=0;static int g15ExecWakeRcsOnly=-1;static uint8_t *g15ExecWakeOwnerE[6]={};
+static uint64_t g15ExecWakeTakesE=0,g15ExecWakeRelsE=0;
+static void g15ExecWakeTimer(thread_call_param_t,thread_call_param_t);
+static thread_call_t g15ExecWakeCall;
+static void g15ExecWakeArgs() {
+ if(g15ExecWakeOff<0)g15ExecWakeOff=checkKernelArgument("-wex-g15-execwake-off");
+ if(!g15ExecWakeCall && !g15ExecWakeOff){static volatile uint32_t once=0;if(__sync_bool_compare_and_swap(&once,0,1))g15ExecWakeCall=thread_call_allocate(g15ExecWakeTimer,nullptr);}
+ if(g15ExecWakeRcsOnly<0)g15ExecWakeRcsOnly=checkKernelArgument("-wex-g15-execwake-rcs");
+}
+static void g15ExecWakeTakeE(unsigned e,uint8_t *owner) {
+ if(e<1 || e>5 || !owner)return;
+ g15ExecWakeArgs();if(g15ExecWakeOff || g15ExecWakeRcsOnly)return;
+ if(__sync_fetch_and_or(&g15ExecWakeMask,1U<<e)&(1U<<e))return;
+ tglCSBForceWake[0](owner,true,7);g15ExecWakeOwnerE[e]=owner;++g15ExecWakeTakesE;
+}
+static void g15ExecWakeReleaseE(unsigned e) {
+ if(e<1 || e>5 || !(__sync_fetch_and_and(&g15ExecWakeMask,~(1U<<e))&(1U<<e)))return;
+ if(g15ExecWakeOwnerE[e])tglCSBForceWake[0](g15ExecWakeOwnerE[e],false,7);
+ ++g15ExecWakeRelsE;
+}
+static void g15ExecWakeRelease() {
+ for(unsigned e=1;e<6;++e)g15ExecWakeReleaseE(e);
+ if(!__sync_bool_compare_and_swap(&g15ExecWake,1,0))return;
+ if(g15ExecWakeOwner)tglCSBForceWake[0](g15ExecWakeOwner,false,1);
+ ++g15ExecWakeRels;
+}
+static void g15ExecWakeReleaseRcs() {
+ if(!__sync_bool_compare_and_swap(&g15ExecWake,1,0))return;
+ if(g15ExecWakeOwner)tglCSBForceWake[0](g15ExecWakeOwner,false,1);
+ ++g15ExecWakeRels;
+}
+static uint64_t g15WrapWillSleep(void *acc) {
+ g15WillSleepN++;g15WillSleepT=mach_absolute_time();g15CSBSinceSleep=0;
+ g15PsrLeave(3);
+ g15ExecWakeRelease();
+ g15SnapAll(0);
+ // Marca so depois do original: ele ainda espera a GPU ficar ociosa (eventos de conclusao precisam passar).
+ const auto r=reinterpret_cast<uint64_t (*)(void *)>(g15OrgWillSleep)(acc);
+ g15SaveActive();
+ g15GpuAsleep=0xFFFFFFFF;return r;
+}
+// G15 (08/11): registradores de cada motor (base = ponteiro do CSB - 0x3A0) em 3 momentos: 0 = cada tglCSBInitialize
+// antes do repouso (boot), 1 = no tglCSBInitialize do despertar, 2 = agora (refeito a cada publicacao). Registro
+// G15EngineRegs[fase][motor][16].
+static const uint16_t g15EngineOff[]={0x30,0x34,0x38,0x3C,0x80,0x98,0x9C,0xA8,0x180,0x234,0x238,0x29C,0x3A0,0x550};
+static uint32_t g15EngineRegs[3][6][16];
+static void g15EngineSnap(TGLCSBIO &io,unsigned phase) {
+ if(io.engine>=6 || io.pointerReg<0x3A0 || phase>2)return;
+ io.acquire();const auto base=io.pointerReg-0x3A0;auto r=g15EngineRegs[phase][io.engine];
+ r[0]=base;
+ for(unsigned i=0;i<arrsize(g15EngineOff);++i)r[1+i]=*reinterpret_cast<volatile uint32_t *>(io.bar+base+g15EngineOff[i]);
+ r[15]=*reinterpret_cast<volatile uint32_t *>(io.hwsp+0xBC);
+}
+static void g15SaveActive() {
+ for(unsigned e=0;e<6;++e)if(tglCSBEngines[e].streamer && tglCSBEngines[e].hardwareReady){
+  TGLCSBIO io(tglCSBEngines[e].streamer,0);if(io.engine>=6 || io.pointerReg<0x3A0)continue;io.acquire();
+  auto &a=g15ActiveIdx[io.engine];a[0]=1;a[1]=*reinterpret_cast<uint32_t *>(io.streamer+0x50);
+  a[2]=*reinterpret_cast<volatile uint32_t *>(io.bar+io.pointerReg-0x3A0+0x234);
+ }
+}
+static void g15SnapAll(unsigned phase) {
+ for(unsigned e=0;e<6;++e)if(tglCSBEngines[e].streamer && tglCSBEngines[e].hardwareReady){TGLCSBIO io(tglCSBEngines[e].streamer,0);g15EngineSnap(io,phase);}
+}
+static void g15PublishSleep() {
+ g15SnapAll(2);
+ IORegistryEntry::getRegistryRoot()->setProperty("G15EngineRegs",g15EngineRegs,sizeof(g15EngineRegs));
+ uint64_t r[]={g15WillSleepN,g15DidWakeN,g15ResetWakeN,g15CSBDropped,g15CSBStale,g15CSBSinceReset,g15GpuAsleep};
+ IORegistryEntry::getRegistryRoot()->setProperty("G15SleepCounters",r,sizeof(r));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15StaleLog",g15StaleLog,sizeof(g15StaleLog));
+ { uint64_t f=g15CSBFixed;IORegistryEntry::getRegistryRoot()->setProperty("G15CSBFixed",f,64); }
+}
+static uint64_t g15WrapDidWake(void *acc) {
+ g15DidWakeN++;g15DidWakeT=mach_absolute_time();
+ const auto ret=reinterpret_cast<uint64_t (*)(void *)>(g15OrgDidWake)(acc);
+ // GuC 70 etapa 8, passo 1: o GuC depois do repouso (c000 READY? o H2G andando?). 30/11 18:53-19:09 o repouso pela
+ // tampa voltou bem no modo 70; a recarga no despertar so entra se isto mostrar o GuC parado.
+ g15PublishSleep();return ret;
+}
+static uint64_t g15Since(uint64_t t) {
+ if(!t)return UINT64_MAX;uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-t,&ns);return ns/1000;
+}
+static void g15SleepPanic(const char *kind,const uint32_t *entry) {
+ if(!g15WillSleepN)return;
+ PANIC("igfx","G15-sono %s asleep=%x dropped=%llu stale=%llu entry=%x:%x willSleep=%llu didWake=%llu resetOnWake=%llu us_desde(willSleep=%llu didWake=%llu reset=%llu) csbDesdeSleep=%llu csbDesdeReset=%llu",
+  kind,(unsigned)g15GpuAsleep,g15CSBDropped,g15CSBStale,entry?entry[0]:0,entry?entry[1]:0,g15WillSleepN,g15DidWakeN,g15ResetWakeN,g15Since(g15WillSleepT),g15Since(g15DidWakeT),g15Since(g15ResetWakeT),
+  g15CSBSinceSleep,g15CSBSinceReset);
+}
+
 bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ {
+  KernelPatcher::RouteRequest g15routes[] {
+   {"__ZN16IntelAccelerator15systemWillSleepEv",g15WrapWillSleep,g15OrgWillSleep},
+   {"__ZN16IntelAccelerator13systemDidWakeEv",g15WrapDidWake,g15OrgDidWake}
+  };
+  const bool g15ok=patcher.routeMultiple(index,g15routes,2,address,size);patcher.clearError();
+  IORegistryEntry::getRegistryRoot()->setProperty("G15SleepTraceReady",g15ok);
+  // G15 (11/11): estado do escalonador quando o IOAccel acusa falta de progresso (antes do reset) e destravamentos
+  // candidatos por mascara (boot-arg wexg15unstick; 0 = so registra). Ver g15WrapCheckProgress.
+  KernelPatcher::RouteRequest g15p[] {{"__ZN12IGScheduler516checkForProgressE10IGHwCsType",g15WrapCheckProgress,g15OrgCheckProgress}};
+  const bool pok=patcher.routeMultiple(index,g15p,1,address,size);patcher.clearError();
+  { // G15 (24/11): fim do loop de reset com o motor parado (ver g15OrgEventTimeout). As tabelas indice -> motor sao locais:
+    // lidas dos dois LEA do proprio eventTimeout (16.0.0: +0x3B lea rsi,LUT_SCI; +0x45 lea rbx,LUT), conferidos byte a byte.
+   g15StampBanOff=checkKernelArgument("-wex-g15-stampban-off");
+   g15BBDumpOff=checkKernelArgument("-wex-g15-bbdump-off");
+   g15StampBanLog=checkKernelArgument("-wex-g15-stampban-log");
+   const auto et=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN19IGAccelEventMachine12eventTimeoutEi",address,size);patcher.clearError();
+   const auto su=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN16IntelAccelerator17signalStampUpdateERK8IGBitSetILm64EE",address,size);patcher.clearError();
+   const auto gs=patcher.solveSymbol<mach_vm_address_t>(index,"__ZNK11IGAccelTask9getStampsEv",address,size);patcher.clearError();
+   bool sok=false;
+   if(!g15StampBanOff && et && su && gs) {
+    auto p=reinterpret_cast<const uint8_t *>(et);
+    static const uint8_t head[]={0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53};
+    if(!memcmp(p,head,sizeof(head)) && p[0x3B]==0x48 && p[0x3C]==0x8D && p[0x3D]==0x35 && p[0x45]==0x48 && p[0x46]==0x8D && p[0x47]==0x1D &&
+       p[0x63]==0x44 && p[0x64]==0x0F && p[0x65]==0xB6 && p[0x66]==0x3B) {   // +0x63: movzbl (%rbx),%r15d (le a tabela)
+     int32_t r1,r2;memcpy(&r1,p+0x3E,4);memcpy(&r2,p+0x48,4);
+     g15StampLUTSCI=p+0x42+r1;g15StampLUT=p+0x4C+r2;
+     // Layout do IOAF2 487.4.4 conferido no desmonte (getStamp = *(em+0xFC+idx*24); testStamp le *(em+0x28)[idx]) e o
+     // do signalStampUpdate (accel+0x150 -> getStamps, slot +idx*64). getStamps: mov rdi,[rdi+0x288]; jmp (16.0.0).
+     auto g=reinterpret_cast<const uint8_t *>(gs);
+     static const uint8_t gsHead[]={0x55,0x48,0x89,0xE5,0x48,0x8B,0xBF,0x88,0x02,0x00,0x00,0x5D,0xE9};
+     auto s=reinterpret_cast<const uint8_t *>(su);
+     static const uint8_t suTask[]={0x48,0x8B,0xBF,0x50,0x01,0x00,0x00,0xE8};   // +0x30: mov rdi,[rdi+0x150]; call getStamps
+     int32_t rel=0;memcpy(&rel,s+0x38,4);
+     if(!memcmp(g,gsHead,sizeof(gsHead)) && !memcmp(s+0x30,suTask,sizeof(suTask)) && s+0x3C+rel==g) {
+      g15SignalStampUpdate=su;g15GetStamps=gs;
+      KernelPatcher::RouteRequest g15e[] {{"__ZN19IGAccelEventMachine12eventTimeoutEi",g15WrapEventTimeout,g15OrgEventTimeout}};
+      sok=patcher.routeMultiple(index,g15e,1,address,size);patcher.clearError();
+     }
+     if(!sok)g15SignalStampUpdate=g15GetStamps=0;
+    }
+   }
+   IORegistryEntry::getRegistryRoot()->setProperty("G15StampBanReady",sok);
+  }
+  PE_parse_boot_argn("wexg15unstick",&g15UnstickMask,sizeof(g15UnstickMask));
+  // G15 (16/11): o reset do RCS zera tambem o CCS; ver g15WrapResetEngine. -wex-g15-ccsreset-off desliga.
+  g15CcsResetOff=checkKernelArgument("-wex-g15-ccsreset-off");
+  // 16/11 19:04: a restauracao por software do CCS (4 registradores) deixa o CCS sem executar nada; fica so com este boot-arg.
+  // Sem ele, o CCS passa pelo reset completo da propria Apple (detectado sem progresso), e o banimento age nesse reset.
+  g15CcsSwReset=checkKernelArgument("-wex-g15-ccsreset-sw");
+  g15GsyncOn=checkKernelArgument("-wex-g15-gsync");
+  // 16/11 21:00 (PRM TGL Vol14, "SVSM: Dual Context - Invalidate hang": o escalonador tem de garantir que CCS e RCS nao
+  // rodem em paralelo; invalidar o state cache com o sampler ativo trava). O i915 nunca usa o CCS no TGL; a Apple liga
+  // pelo Info.plist (EnableMultiContext=1; padrao do codigo 0). Com -wex-g15-noccs a chave lida em populateAccelConfig
+  // vira "EnableMultiContexX" (nao existe -> 0): "Multi-Context (Compute Command Streamer) Disabled!", compute no RCS.
+  if(checkKernelArgument("-wex-g15-noccs")) {
+   static const uint8_t f[]="EnableMultiContext",r[]="EnableMultiContexX";
+   auto site=reinterpret_cast<uint8_t *>(address+0x94AC6);
+   bool ok=currentGraphics && size>0x94AC6+sizeof(f) && !memcmp(site,f,sizeof(f));
+   if(ok) {
+    KernelPatcher::LookupPatch patch {currentGraphics,f,r,sizeof(f),1};
+    patcher.applyLookupPatch(&patch,site,sizeof(f)+1);
+    ok=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(site,r,sizeof(r));
+   }
+   patcher.clearError();
+   IORegistryEntry::getRegistryRoot()->setProperty("G15NoCCS",ok);
+  }
+  g15GetDefaultReset=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN16IntelAccelerator20getDefaultResetValueEj",address,size);patcher.clearError();
+  // endereco do processGPUReset do streamer: com a rota instalada mais abaixo, chamar ali passa pelo wrapTGLCSBReset
+  g15StreamerReset=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN26IGHardwareCommandStreamer515processGPUResetEv",address,size);patcher.clearError();
+  KernelPatcher::RouteRequest g15r[] {{"__ZN20IGHardwareRingBuffer19resetGraphicsEngineEP17IGHardwareContext",g15WrapResetEngine,g15OrgResetEngine}};
+  { // G15 (16/11): rotinas do processGPUReset da Apple, para pular o trabalho de um contexto banido do CCS (g15BanSkip)
+   const char *nm[5]={"__ZN17IGHardwareContext10beginResetEv","__ZN17IGHardwareContext8endResetEv","__ZN17IGHardwareContext14updateRingTailEj",
+    "__ZN20IGHardwareRingBuffer9resetRingEv","__ZN20IGHardwareRingBuffer19resubmitStampToRingEjPj"};
+   mach_vm_address_t *dst[5]={&g15CtxBeginReset,&g15CtxEndReset,&g15CtxUpdateTail,&g15RingReset,&g15RingStamp};
+   for(unsigned i=0;i<5;++i){*dst[i]=g15CcsResetOff?0:patcher.solveSymbol<mach_vm_address_t>(index,nm[i],address,size);patcher.clearError();}
+  }
+  const bool rok=!g15CcsResetOff && g15GetDefaultReset && g15StreamerReset && patcher.routeMultiple(index,g15r,1,address,size);patcher.clearError();
+  uint32_t rv[2]={rok,0};IORegistryEntry::getRegistryRoot()->setProperty("G15CcsReset",rv,sizeof(rv));
+  uint32_t pv[2]={pok,g15UnstickMask};IORegistryEntry::getRegistryRoot()->setProperty("G15Progress",pv,sizeof(pv));
+  g15HangSysctlRegister();
+ }
  KernelPatcher::RouteRequest routes[] {
   {"__ZN26IGHardwareCommandStreamer54initEP22IOGraphicsAccelerator2P10IOWorkLoopP12IGScheduler510IGHwCsType",wrapTGLCSBInit,orgTGLCSBInit},
   {"__ZN26IGHardwareCommandStreamer511resetOnWakeEv",wrapTGLCSBWake,orgTGLCSBWake},
@@ -16349,13 +18061,728 @@ bool XE::wrapTGLCSBInit(void *streamer,void *owner,void *loop,void *scheduler,un
  }
  return ok;
 }
-void XE::wrapTGLCSBWake(void *streamer) { tglCSBInitialize(streamer); }
+void XE::wrapTGLCSBWake(void *streamer) {
+ g15ResetWakeN++;g15ResetWakeT=mach_absolute_time();g15CSBSinceReset=0;
+ // G15 (08/11): o resetOnWake nativo so poe os ponteiros do CSB em 7 (modo de 6 eventos); NAO chamar (teste 9: panic
+ // "CSB12 native/software head mismatch"). O que falta no despertar e o modo: a GPU perde energia no repouso e o
+ // GFX_MODE volta ao padrao (6 eventos), mas o WhateverXe so liga o bit dos 12 eventos no initModeRegisters do boot;
+ // o consumidor de 12 lia as posicoes 6-11 com eventos velhos (panics EL-null/ID-mismatch dos testes 2-5). Religa o
+ // bit 3 (escrita mascarada 0x00080008, a mesma do boot) antes de reinicializar o CSB, com a GPU ainda sem trabalho.
+ {
+  static uint32_t calls=0;uint32_t rec[8]={++calls,0,0,0,0,0,0,0};
+  TGLCSBIO io(streamer,0);io.acquire();g15EngineSnap(io,1);
+  if(io.engine<6 && g15ActiveIdx[io.engine][0]) {
+   auto &a=g15ActiveIdx[io.engine];a[3]=*reinterpret_cast<uint32_t *>(io.streamer+0x50);
+   a[4]=*reinterpret_cast<volatile uint32_t *>(io.bar+io.pointerReg-0x3A0+0x234);
+   // G15 (09/11): a GPU mantem o estado no Deep Idle (teste 11), inclusive o ponteiro de execlist atual; a Apple
+   // recomeca o indice dela e os eventos passam a apontar para a lista errada (teste 12). Restaura o de antes do repouso.
+   static int off=-1;if(off<0)off=checkKernelArgument("-wex-g15-wake-active-off");
+   if(!off && a[1]<2)*reinterpret_cast<uint32_t *>(io.streamer+0x50)=a[1];
+  }
+  IORegistryEntry::getRegistryRoot()->setProperty("G15ActiveIdx",g15ActiveIdx,sizeof(g15ActiveIdx));
+  auto reg=reinterpret_cast<volatile uint32_t *>(io.bar+io.modeReg);
+  const uint32_t before=*reg;
+  if(before!=~0U && !(before&8)){*reg=0x00080008;(void)*reg;}
+  rec[1]=io.engine;rec[2]=before;rec[3]=*reg;
+  rec[4]=*reinterpret_cast<volatile uint32_t *>(io.bar+io.pointerReg);
+  static uint32_t last[6][4];if(io.engine<6){last[io.engine][0]=calls;last[io.engine][1]=before;last[io.engine][2]=rec[3];last[io.engine][3]=rec[4];}
+  IORegistryEntry::getRegistryRoot()->setProperty("G15WakeMode",last,sizeof(last));
+ }
+ // G15 (09/11, testes 11-13): no Deep Idle a GPU MANTEM o estado (registradores iguais ao dormir e ao despertar) e
+ // continua escrevendo eventos da posicao em que estava; o TGLCSB::initialize (feito para depois de um reset) forcava os
+ // ponteiros para 11 e a leitura ficava desalinhada para sempre (eventos de contextos ja retirados -> EL-null). Se o
+ // ponteiro de escrita do hardware e valido e bate com a copia na HWS, so alinha a leitura do WhateverXe e da Apple a
+ // ele (a GPU estava ociosa: nao ha evento pendente). Senao (estado de reset), inicializa como antes.
+ // -wex-g15-wake-resync-off volta sempre ao initialize.
+ {
+  TGLCSBIO io(streamer,0);io.acquire();
+  const uint32_t ptr=*reinterpret_cast<volatile uint32_t *>(io.bar+io.pointerReg),wp=ptr&0xF;
+  const uint32_t hwsTail=*reinterpret_cast<volatile uint32_t *>(io.hwsp+0xBC);
+  static int off=-1;if(off<0)off=checkKernelArgument("-wex-g15-wake-resync-off");
+  static uint32_t rs[6][4];
+  auto &e=tglCSBEngines[io.engine];
+  const bool keep=!off && io.engine<6 && wp<TGLCSB::Capacity && hwsTail==wp && e.streamer==streamer && e.hardwareReady;
+  if(io.engine<6){rs[io.engine][0]++;rs[io.engine][1]=ptr;rs[io.engine][2]=hwsTail;rs[io.engine][3]=keep;}
+  if(keep) {
+   e.state.head=wp;e.state.error=TGLCSB::Error::None;
+   *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)=wp;++e.resets;
+  }
+  IORegistryEntry::getRegistryRoot()->setProperty("G15WakeResync",rs,sizeof(rs));
+  if(!keep)tglCSBInitialize(streamer);
+ }
+ for(unsigned i=0;i<arrsize(tglCSBEngines);++i)if(tglCSBEngines[i].streamer==streamer)__sync_fetch_and_and(&g15GpuAsleep,~(1U<<i));
+}
+// G15 (11/11): travamentos da UHD (gpuRestart 801) mostram a GPU ociosa, nada no ELSP e stamps pendentes que nem
+// chegaram ao anel: o escalonador do host parou de despachar. Para separar as causas, cada processGPUReset registra
+// no log do kernel (sobrevive ao reinicio) o estado de TODOS os motores antes da reinicializacao do CSB:
+//  pend>0          -> eventos do CSB escritos pela GPU e nao consumidos;
+//  el*!=0 e pend=0 -> o software acha que ha contexto na GPU, mas a GPU nao mandou o evento de fim;
+//  tudo vazio      -> trabalho preso numa dependencia (semaforo/fence), nao no CSB.
+// So leitura (MMIO com forcewake, como o proprio reset). `log show --predicate 'eventMessage CONTAINS "G15-gpureset"'`.
+static uint64_t g15LastCSBT[6];
+static uint32_t g15ResetLogN=0;
+
+// G15 (11/11, 2a etapa): o desmonte do AppleIntelTGLGraphics mostra que o despacho (schedDispatch) so anda se
+//  - o motor nao esta em pausa (streamer+0x1C00; IGScheduler5::pause so e chamado no tratamento do hang);
+//  - "pode enviar" (streamer+0x1C3C) = 1: zerado no submitExecList, religado so pelo evento IdleToActive/Preempted;
+//  - a guarda de reentrada (streamer+0x1C38) esta livre; e a prioridade nao esta em pausa termica
+//    (IGScheduler5+0x5E4+i*0x180, desfeita so por temporizador; atributo termico em +0xA90..0xA9C);
+//  e que tudo roda no workloop (a fonte streamer+0x58). O checkForProgress chuta essa fonte por ~2,5 s antes do reset.
+// Registra tudo isso na entrada e na saida do checkForProgress (G15-sched/G15-hist/G15-progress), com os ultimos
+// eventos de cada motor (S = submitExecList, C = evento do CSB, D = evento descartado).
+// G15 (11/11 23h): o IOLog de kext injetado pelo OpenCore NAO chega ao log persistente (so ao dmesg, que se perde no
+// reinicio): o hang das 22:34 nao deixou nenhuma linha G15-. Tudo passa a ir tambem para um buffer de texto, gravado
+// em /private/var/log/g15-uhd-hang-<epoch>.txt (FileIO do Lilu) a cada checkForProgress e nos primeiros resets.
+static char g15LogBuf[256*1024];static volatile uint32_t g15LogLen=0;static char g15LogPath[80];static int g15LogFlushRc=-999;
+static void g15Logf(const char *fmt,...) __printflike(1,2);
+static void g15Logf(const char *fmt,...) {
+ char line[720];va_list ap;va_start(ap,fmt);int n=vsnprintf(line,sizeof(line),fmt,ap);va_end(ap);
+ if(n<=0)return;if(static_cast<size_t>(n)>=sizeof(line)){n=sizeof(line)-1;line[n-1]='\n';}
+ IOLog("%s",line);
+ const uint32_t off=__sync_fetch_and_add(&g15LogLen,static_cast<uint32_t>(n));
+ if(off<sizeof(g15LogBuf) && sizeof(g15LogBuf)-off>=static_cast<uint32_t>(n))memcpy(g15LogBuf+off,line,n);
+ else __sync_fetch_and_sub(&g15LogLen,static_cast<uint32_t>(n));
+}
+static void g15LogFlush() {
+ uint32_t len=g15LogLen;if(len>sizeof(g15LogBuf))len=sizeof(g15LogBuf);if(!len)return;
+ if(!g15LogPath[0]) {
+  clock_sec_t sec=0;clock_usec_t usec=0;clock_get_calendar_microtime(&sec,&usec);
+  snprintf(g15LogPath,sizeof(g15LogPath),"/private/var/log/g15-uhd-hang-%lu.txt",static_cast<unsigned long>(sec));
+ }
+ static volatile uint32_t busy=0;if(!__sync_bool_compare_and_swap(&busy,0,1))return;
+ g15LogFlushRc=FileIO::writeBufferToFile(g15LogPath,g15LogBuf,len);busy=0;
+}
+struct G15Ev {uint64_t t,raw;uint8_t type,handler,actB,actA,canB,canA;};
+static G15Ev g15Hist[6][32];static volatile uint32_t g15HistN[6];
+static volatile uint64_t g15CSBTotal=0;
+static uint32_t g15HistAdd(unsigned e,uint8_t type,uint64_t raw,uint8_t handler,const uint8_t *st) {
+ if(e>=6)return 0;const uint32_t i=__sync_fetch_and_add(&g15HistN[e],1)&31;auto &h=g15Hist[e][i];
+ h.t=mach_absolute_time();h.raw=raw;h.type=type;h.handler=handler;
+ h.actB=h.actA=static_cast<uint8_t>(*reinterpret_cast<const uint32_t *>(st+0x50));h.canB=h.canA=st[0x1C3C];return i;
+}
+static void g15HistDone(unsigned e,uint32_t i,const uint8_t *st,uint8_t type=0) {
+ if(e>=6)return;auto &h=g15Hist[e][i&31];if(type)h.type=type;
+ h.actA=static_cast<uint8_t>(*reinterpret_cast<const uint32_t *>(st+0x50));h.canA=st[0x1C3C];
+}
+// G15: soltura dos motores 1..5. No ActiveToIdle as listas quase sempre ainda estao ocupadas (o original so as limpa
+// depois), entao a checagem ali deixava a referencia presa (teste 12/11 18:21: ewm=e com os motores ociosos). Varre em
+// todo envio e todo evento de qualquer motor: solta quando o ultimo evento do motor e um ActiveToIdle e as listas esvaziaram.
+// G15 (13/11 23:30): o RCS tambem (antes so 1..5). A/B de 13/11: com a tela acesa e parada o RCS ficava com a referencia
+// (o ActiveToIdle chega antes de o original limpar as listas e depois nao vem mais evento) -> GT sem RC6, pacote preso em
+// C0, 13,6 W contra 2,5 W sem o execwake. Bit 0 da mascara = RCS (g15ExecWake). Retorna se ainda falta soltar algum ocioso.
+static bool g15ExecWakeSweep() {
+ const uint32_t mask=g15ExecWakeMask|(g15ExecWake?1U:0U);if(!mask)return false;
+ bool pending=false;
+ for(unsigned e=0;e<6;++e) {
+  if(!(mask&(1U<<e)))continue;
+  auto st=static_cast<uint8_t *>(tglCSBEngines[e].streamer);const uint32_t n=g15HistN[e];if(!st || !n)continue;
+  const auto &h=g15Hist[e][(n-1)&31];if(h.type!='C' || h.handler!=3)continue;
+  bool idle=true;
+  for(unsigned i=0;i<4;++i)if(*reinterpret_cast<void **>(st+0x30+i*8))idle=false;
+  if(!idle){pending=true;continue;}
+  if(g15HistN[e]!=n)continue;   // chegou envio/evento novo no meio: o proximo ActiveToIdle cuida
+  if(e==0)g15ExecWakeReleaseRcs();else g15ExecWakeReleaseE(e);
+ }
+ return pending;
+}
+// Checagem atrasada: sem evento depois do ultimo ActiveToIdle (tela parada) a varredura nao rodaria. 2 ms depois do
+// ocioso, repete ate 25 vezes enquanto o original ainda nao limpou as listas.
+static volatile uint32_t g15ExecWakeTries=0;
+static uint64_t g15ExecWakeLate=0;
+static void g15ExecWakeArm(){if(!g15ExecWakeCall)return;uint64_t dl;clock_interval_to_deadline(2,1000000,&dl);thread_call_enter_delayed(g15ExecWakeCall,dl);}
+static void g15ExecWakeTimer(thread_call_param_t,thread_call_param_t) {
+ const uint32_t before=(g15ExecWake?1U:0U)|g15ExecWakeMask;
+ const bool pending=g15ExecWakeSweep();
+ if(before!=((g15ExecWake?1U:0U)|g15ExecWakeMask))++g15ExecWakeLate;
+ if(pending && __sync_add_and_fetch(&g15ExecWakeTries,1)<25)g15ExecWakeArm();
+}
+static void g15LogHist(const char *tag,uint32_t n) {
+ for(unsigned e=0;e<6;++e) {
+  const uint32_t total=g15HistN[e];if(!total)continue;
+  const uint32_t count=total<24?total:24;
+  for(uint32_t k=0;k<count;k+=6) {
+   char line[420];size_t used=0;line[0]=0;
+   for(uint32_t j=k;j<count && j<k+6;++j) {
+    const auto &h=g15Hist[e][(total-count+j)&31];
+    const int w=snprintf(line+used,sizeof(line)-used,"%c%llu:%llx/%u/%u>%u/%u>%u ",h.type,g15Since(h.t)/1000,h.raw,
+     h.handler,h.actB,h.actA,h.canB,h.canA);
+    if(w<0 || static_cast<size_t>(w)>=sizeof(line)-used)break;used+=w;
+   }
+   g15Logf("G15-hist %s #%u e=%u %u/%u (tipo ms:raw/handler/ativo>ativo/pode>pode): %s\n",tag,n,e,k,total,line);
+  }
+ }
+}
+// G15 (24/11): despejo do lote no hang do RCS (Wa_1606932921: PIPE_CONTROL com bits de 3D em modo GPGPU?). O relatorio da
+// Apple nao traz o lote (memoria do app). Aqui: ACTHD (onde o CS parou), raiz da ppGTT do contexto residente (RING_PDP0 do
+// RCS, 0x2270/0x2274 = PML4 em 48 bits), passeio de 4 niveis (PDPE b7 = 1G, PDE b7 = 2M, PDE b11 = PT de 64K: entradas a
+// cada 16), e leitura fisica por IOMemoryDescriptor (so leitura). Grava 160 dwords (0x240 bytes antes do ACTHD, 0x40 depois)
+// e decodifica cada PIPE_CONTROL (0x7a0000xx) e PIPELINE_SELECT (0x6904xxxx) achado. -wex-g15-bbdump-off desliga.
+static bool g15PhysRead64(uint64_t pa,uint64_t &v) {
+ if(!pa || (pa&7) || pa>=(1ULL<<46))return false;
+ IOMemoryDescriptor *md=IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(pa&~0xFFFULL),4096,kIODirectionIn);
+ if(!md)return false;
+ IOMemoryMap *m=md->createMappingInTask(kernel_task,0,kIOMapAnywhere|kIOMapReadOnly|kIOMapDefaultCache);
+ md->release();if(!m)return false;
+ v=*reinterpret_cast<volatile uint64_t *>(m->getVirtualAddress()+(pa&0xFFF));m->release();return true;
+}
+static bool g15PpgttWalk(uint64_t pml4,uint64_t va,uint64_t &pa) {
+ const uint64_t M=0x0000FFFFFFFFF000ULL;uint64_t e;
+ if(!g15PhysRead64((pml4&M)+((va>>39)&511)*8,e) || !(e&1))return false;
+ if(!g15PhysRead64((e&M)+((va>>30)&511)*8,e) || !(e&1))return false;
+ if(e&0x80){pa=(e&0x0000FFFFC0000000ULL)+(va&0x3FFFFFFFULL);return true;}
+ if(!g15PhysRead64((e&M)+((va>>21)&511)*8,e) || !(e&1))return false;
+ if(e&0x80){pa=(e&0x0000FFFFFFE00000ULL)+(va&0x1FFFFFULL);return true;}
+ const bool ips=(e&0x800)!=0;
+ uint32_t idx=(va>>12)&511;if(ips)idx&=~15U;
+ if(!g15PhysRead64((e&M)+idx*8,e) || !(e&1))return false;
+ pa=ips?(e&0x0000FFFFFFFF0000ULL)+(va&0xFFFFULL):(e&M)+(va&0xFFFULL);return true;
+}
+static void g15DumpBatch(volatile uint8_t *bar,uint32_t base,const char *tag,uint32_t n) {
+ auto rd=[&](uint32_t r){return *reinterpret_cast<volatile uint32_t *>(bar+r);};
+ const uint64_t acthd=((static_cast<uint64_t>(rd(base+0x5C))<<32)|rd(base+0x74))&~3ULL;
+ const uint64_t pml4=(static_cast<uint64_t>(rd(base+0x274))<<32)|rd(base+0x270);
+ const uint32_t bbst=rd(base+0x110);
+ g15Logf("G15-bb %s #%u acthd=%llx pdp0=%llx bbstate=%x\n",tag,n,acthd,pml4,bbst);
+ if(!acthd || !pml4 || !(bbst&0x20))return;   // so quando o CS esta dentro de um lote (BB_STATE b5 = ppGTT)
+ static uint32_t dw[160];const uint64_t from=acthd-0x240;unsigned got=0;uint64_t lastPage=~0ULL,pageBase=0;
+ for(unsigned i=0;i<160;i+=2) {
+  const uint64_t va=from+i*4;
+  if((va&~0xFFFULL)!=lastPage){lastPage=va&~0xFFFULL;if(!g15PpgttWalk(pml4,lastPage,pageBase)){pageBase=0;}}
+  uint64_t q=0;
+  if(pageBase && g15PhysRead64(pageBase+(va&0xFFF),q)){dw[i]=static_cast<uint32_t>(q);dw[i+1]=static_cast<uint32_t>(q>>32);got+=2;}
+  else dw[i]=dw[i+1]=0xDEADDEAD;
+ }
+ g15Logf("G15-bb %s #%u lote %llx..%llx lidos=%u (ACTHD = dword 144)\n",tag,n,from,from+160*4,got);
+ for(unsigned i=0;i<160;i+=8)
+  g15Logf("G15-bb %03u: %08x %08x %08x %08x %08x %08x %08x %08x\n",i,dw[i],dw[i+1],dw[i+2],dw[i+3],dw[i+4],dw[i+5],dw[i+6],dw[i+7]);
+ static const char *bad[]={"DepthFlush",nullptr,nullptr,nullptr,"VFInv",nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,
+  "RTFlush","DepthStall",nullptr,nullptr,nullptr,"PSDSync",nullptr,"SnapReset",nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,
+  nullptr,nullptr,"TileFlush",nullptr,nullptr,nullptr};
+ for(unsigned i=0;i+1<160;++i) {
+  if((dw[i]&0xFFFFFF00U)==0x7A000000U && (dw[i]&0xFF)==4) {
+   char b[96];size_t u=0;b[0]=0;
+   for(unsigned k=0;k<32;++k)if(bad[k] && (dw[i+1]>>k&1))u+=snprintf(b+u,sizeof(b)-u,"%s ",bad[k]);
+   if(dw[i+1]&2)u+=snprintf(b+u,sizeof(b)-u,"PixScoreboard ");
+   g15Logf("G15-bb PIPE_CONTROL @%u dw0=%x dw1=%x post=%u csstall=%u proibidos-em-GPGPU: %s\n",i,dw[i],dw[i+1],(dw[i+1]>>14)&3,
+    (dw[i+1]>>20)&1,u?b:"nenhum");
+  } else if((dw[i]&0xFFFF0000U)==0x69040000U) {
+   g15Logf("G15-bb PIPELINE_SELECT @%u dw0=%x -> %s\n",i,dw[i],(dw[i]&3)==2?"GPGPU":(dw[i]&3)==0?"3D":"media");
+  }
+ }
+}
+static void g15LogSched(const char *tag,uint32_t n,uint32_t cs) {
+ uint8_t *sched=nullptr,*owner=nullptr;volatile uint8_t *bar=nullptr;
+ for(unsigned e=0;e<arrsize(tglCSBEngines);++e) {
+  auto &eng=tglCSBEngines[e];
+  if(!eng.streamer || !eng.hardwareReady)continue;
+  TGLCSBIO io(eng.streamer,0);io.acquire();
+  auto st=io.streamer;sched=*reinterpret_cast<uint8_t **>(st+0x20);owner=io.owner;bar=io.bar;
+  const uint32_t base=io.pointerReg-0x3A0;
+  auto rd=[&](uint32_t r){return *reinterpret_cast<volatile uint32_t *>(io.bar+r);};
+  const uint32_t hwsTail=*reinterpret_cast<volatile uint32_t *>(io.hwsp+0xBC),head=eng.state.head;
+  const uint32_t pend=(hwsTail<TGLCSB::Capacity && head<TGLCSB::Capacity)?(hwsTail+TGLCSB::Capacity-head)%TGLCSB::Capacity:99;
+  uint32_t ids[4];
+  for(unsigned i=0;i<4;++i) {
+   void *item=*reinterpret_cast<void **>(st+0x30+i*8);
+   auto ctx=item?*reinterpret_cast<uint8_t **>(item):nullptr;
+   ids[i]=!item?0:ctx?*reinterpret_cast<uint32_t *>(ctx+0x7C):0xFFFFFFFF;
+  }
+  const uint64_t since=g15LastCSBT[e]?g15Since(g15LastCSBT[e])/1000:UINT64_MAX;
+  g15Logf("G15-sched %s #%u cs=%u e=%u pausa=%u guarda=%u pode=%u prog=%u act=%u el0=%x,%x el1=%x,%x pend=%u head=%u hwsTail=%u "
+   "ptr=%x anel=%x/%x exl=%x:%x csbMs=%llu consumed=%llu sq=%x:%x ctl=%x\n",tag,n,cs,e,st[0x1C00],*reinterpret_cast<uint32_t *>(st+0x1C38),st[0x1C3C],
+   *reinterpret_cast<uint32_t *>(st+0x1C40),*reinterpret_cast<uint32_t *>(st+0x50),ids[0],ids[1],ids[2],ids[3],pend,head,hwsTail,
+   rd(io.pointerReg),rd(base+0x34),rd(base+0x30),rd(base+0x234),rd(base+0x238),since,eng.consumed,rd(base+0x510),rd(base+0x514),
+   rd(base+0x550));
+  // G15 (13/11): onde o motor parou (o .gpuRestart da Apple so traz o RCS e le os outros ja zerados). Base do motor
+  // = ponteiro do CSB - 0x3A0 (RCS 0x2000, BCS 0x22000, VCS 0x1C0000, VECS 0x1C8000); CSB inteiro do HWSP (12 x 64 bits).
+  g15Logf("G15-regs %s #%u e=%u base=%x ipeir=%x ipehr=%x acthd=%x:%x dmafadd=%x bbaddr=%x:%x bbstate=%x instdone=%x instps=%x "
+   "eir=%x esr=%x emr=%x mimode=%x ctl=%x start=%x nopid=%x hws=%x mode=%x psmi=%x ctxctl=%x ccid=%x\n",tag,n,e,base,rd(base+0x64),
+   rd(base+0x68),rd(base+0x5C),rd(base+0x74),rd(base+0x78),rd(base+0x168),rd(base+0x140),rd(base+0x110),rd(base+0x6C),
+   rd(base+0x70),rd(base+0xB0),rd(base+0xB8),rd(base+0xB4),rd(base+0x9C),rd(base+0x3C),rd(base+0x38),rd(base+0x94),
+   rd(base+0x80),rd(base+0x29C),rd(base+0x50),rd(base+0x244),rd(base+0x180));
+  // G15 (21/11): workarounds de contexto com o contexto residente (o do hang). bbptr = 0x21C0 (batch por contexto do WEX).
+  if(base==0x2000)g15Logf("G15-ctxwa %s #%u pares=%u bbptr=%x esperado=%x sampler=%x hiz=%x csc4=%x\n",tag,n,
+   __atomic_load_n(&g15CtxWaPairs,__ATOMIC_RELAXED),rd(0x21C0),__atomic_load_n(&tglCPSCounts[3],__ATOMIC_RELAXED),
+   rd(0xE18C),rd(0x7018),rd(0x7300));
+  if(base==0x2000 && tag[0]=='a' && n<=4 && !g15BBDumpOff)g15DumpBatch(io.bar,base,tag,n);
+  {
+   char line[420];size_t used=0;line[0]=0;
+   for(unsigned i=0;i<TGLCSB::Capacity && used<sizeof(line);++i)
+    used+=snprintf(line+used,sizeof(line)-used,"%s%llx",i?" ":"",
+     static_cast<unsigned long long>(*reinterpret_cast<volatile uint64_t *>(io.hwsp+0x40+i*8)));
+   g15Logf("G15-csb %s #%u e=%u head=%u hwsTail=%u: %s\n",tag,n,e,head,hwsTail,line);
+  }
+ }
+ if(!sched || !owner || !bar)return;
+ auto rd=[&](uint32_t r){return *reinterpret_cast<volatile uint32_t *>(bar+r);};
+ auto s32=[&](uint32_t o){return *reinterpret_cast<uint32_t *>(sched+o);};
+ uint64_t flags;memcpy(&flags,owner+0x1190,sizeof(flags));
+ g15Logf("G15-sched %s #%u global pausa=%u termico=%u,%u,%u,%u teto=%u freio=%u,%u,%u,%u atraso=%u,%u,%u,%u idle=%x dpsm=%x flags=%llx "
+  "mst=%x dw=%x,%x ier=%x imr=%x,%x fw=%x,%x swirq=%llu hwirq=%llu csb=%llu asleep=%x fwreq=%x execwake=%u/%llu/%llu ewm=%x/%llu/%llu late=%llu fwgt=%x\n",tag,n,sched[0xA88],
+  s32(0xA90),s32(0xA94),s32(0xA98),s32(0xA9C),s32(0xA8C),sched[0x5E4],sched[0x764],sched[0x8E4],sched[0xA64],
+  s32(0x5E0),s32(0x760),s32(0x8E0),s32(0xA60),s32(0xCD0),*reinterpret_cast<uint32_t *>(owner+0x1458),flags,
+  rd(0x190010),rd(0x190018),rd(0x19001C),rd(0x190030),rd(0x190090),rd(0x1900A0),rd(0xD84),rd(0x130044),
+  g15SWIrqN,g15HWIrqN,g15CSBTotal,(unsigned)g15GpuAsleep,rd(0xA278),g15ExecWake,g15ExecWakeTakes,g15ExecWakeRels,
+  g15ExecWakeMask,g15ExecWakeTakesE,g15ExecWakeRelsE,g15ExecWakeLate,rd(0xA188));
+ // G15 (13/11): GT inteiro (o hang de 12/11 21:17 parou RCS, BCS e VCS juntos): erro/falha de memoria (GAM/TLB),
+ // RC6 e estado dos poços de energia. O historico so nos 6 primeiros: o arquivo de 12/11 21:17 encheu os 256 KB.
+ g15Logf("G15-gt %s #%u err=%x done=%x fault=%x tlb=%x:%x rcstate=%x rcctl=%x corestat=%x pwgt=%x rc6=%x mstr=%x dw0=%x dw1=%x "
+  "gtfifo=%x fwgt=%x ackgt=%x fwr=%x ackr=%x fwm=%x ackm=%x\n",tag,n,rd(0x40A0),rd(0x40B0),rd(0xCEC4),rd(0xCEB8),rd(0xCEBC),
+  rd(0xA094),rd(0xA090),rd(0x138060),rd(0xA2A0),rd(0x138108),rd(0x190010),rd(0x190018),rd(0x19001C),rd(0x120000),
+  rd(0xA188),rd(0x130044),rd(0xA278),rd(0xD84),rd(0xA270),rd(0xD88));
+ if(n<=6 || tag[0]=='m')g15LogHist(tag,n);
+}
+static bool g15Progressed(const uint8_t *st,uint32_t from,unsigned ms) {
+ for(unsigned i=0;i<=ms/10;++i) {
+  if(static_cast<int32_t>(*reinterpret_cast<const volatile uint32_t *>(st+0x1C40)-from)>0)return true;
+  IOSleep(10);
+ }
+ return false;
+}
+static void g15KickAll() {
+ for(auto &eng:tglCSBEngines) {
+  auto st=static_cast<uint8_t *>(eng.streamer);if(!st || !eng.hardwareReady || st[0x1C00])continue;
+  auto src=*reinterpret_cast<IOInterruptEventSource **>(st+0x58);if(src)src->interruptOccurred(nullptr,nullptr,0);
+ }
+}
+// Passo 4 do destravamento, no workloop do motor: repete o envio nativo da lista pendente com o forcewake seguro.
+static IOReturn g15ResubmitAction(OSObject *,void *st,void *fl,void *,void *) {
+ auto x=static_cast<uint8_t *>(st);
+ TGLCSBIO io(x,0);io.acquire();
+ if(io.engine==0 && !g15ExecWakeOff && io.owner && __sync_bool_compare_and_swap(&g15ExecWake,0,1)) {
+  tglCSBForceWake[0](io.owner,true,1);g15ExecWakeOwner=io.owner;++g15ExecWakeTakes;
+ }
+ reinterpret_cast<void (*)(void *,uint32_t)>(g15HostSubmitOrg)(st,static_cast<uint32_t>(reinterpret_cast<uintptr_t>(fl)));
+ return kIOReturnSuccess;
+}
+// Destravamentos candidatos (wexg15unstick=mascara), so quando o original desistiu (ia reiniciar a GPU). Em ordem:
+//  bit0 desfaz a pausa termica; bit1 desfaz pausa esquecida; bit2 religa "pode enviar" com o anel ocioso;
+//  bit3 solta a guarda de reentrada; bit4 (12/11) reenvia a lista quando o ultimo evento do motor e um envio sem resposta
+//  ha mais de 2 s. Cada passo chuta o despacho e espera 400 ms por progresso; o que funcionar fica
+//  no log (G15-unstick) e o reset e evitado.
+static bool g15WrapCheckProgress(void *schedObj,uint32_t cs) {
+ static volatile uint32_t calls=0;const uint32_t n=__sync_add_and_fetch(&calls,1);
+ const uint64_t sw0=g15SWIrqN,hw0=g15HWIrqN,csb0=g15CSBTotal;const bool log=n<=48;
+ if(log)g15LogSched("antes",n,cs);
+ { // G15 (16/11): silencio do CCS NA DETECCAO (as etapas do reset geram CSB e mascaram o hang; ver g15CcsBanFromReset)
+  // so conta com um pedido na lista em execucao do CCS (ocioso sem trabalho tambem fica sem CSB)
+  auto x=static_cast<uint8_t *>(tglCSBEngines[1].streamer);
+  const bool busy=x && *reinterpret_cast<void **>(x+0x30+(*reinterpret_cast<uint32_t *>(x+0x50)&1)*16);
+  const uint64_t q=!busy?0:g15LastCSBT[1]?g15Since(g15LastCSBT[1])/1000:UINT32_MAX;
+  g15CcsQuietCheckMs=q>UINT32_MAX?UINT32_MAX:static_cast<uint32_t>(q);g15CcsQuietCheckT=mach_absolute_time();
+ }
+ const bool ok=reinterpret_cast<bool (*)(void *,uint32_t)>(g15OrgCheckProgress)(schedObj,cs);
+ {
+  clock_sec_t sec=0;clock_usec_t usec=0;clock_get_calendar_microtime(&sec,&usec);
+  g15Logf("G15-progress #%u cs=%u progresso=%u swirq+%llu hwirq+%llu csb+%llu mascara=%x epoch=%lu\n",n,cs,ok,g15SWIrqN-sw0,
+   g15HWIrqN-hw0,g15CSBTotal-csb0,g15UnstickMask,static_cast<unsigned long>(sec));
+ }
+ if(log)g15LogFlush();
+ if(ok || !log)return ok;
+ g15LogSched("depois",n,cs);
+ auto s=static_cast<uint8_t *>(schedObj);
+ auto st=(cs&0xFF)<6?*reinterpret_cast<uint8_t **>(s+0xCA0+(cs&0xFF)*8):nullptr;
+ if(!g15UnstickMask || !st){g15LogFlush();return ok;}
+ for(unsigned step=0;step<5;++step) {
+  if(!(g15UnstickMask&(1U<<step)))continue;
+  uint32_t applied=0;const uint32_t from=*reinterpret_cast<volatile uint32_t *>(st+0x1C40);
+  if(step==0) {
+   for(unsigned i=0;i<4;++i)if(s[0x5E4+i*0x180]){s[0x5E4+i*0x180]=0;applied|=1U<<i;}
+  } else if(step==1) {
+   if(s[0xA88]){s[0xA88]=0;applied|=0x80;}
+   for(unsigned e=0;e<6;++e){auto x=static_cast<uint8_t *>(tglCSBEngines[e].streamer);if(x && x[0x1C00]){x[0x1C00]=0;applied|=1U<<e;}}
+  } else if(step==2) {
+   for(unsigned e=0;e<6;++e) {
+    auto x=static_cast<uint8_t *>(tglCSBEngines[e].streamer);
+    if(!x || !tglCSBEngines[e].hardwareReady || x[0x1C3C])continue;
+    TGLCSBIO io(x,0);io.acquire();const uint32_t base=io.pointerReg-0x3A0;
+    const uint32_t h=*reinterpret_cast<volatile uint32_t *>(io.bar+base+0x34)&0x1FFFFC,t=*reinterpret_cast<volatile uint32_t *>(io.bar+base+0x30)&0x1FFFF8;
+    if(h==t){x[0x1C3C]=1;applied|=1U<<e;}
+   }
+  } else if(step==3) {
+   for(unsigned e=0;e<6;++e){auto x=static_cast<uint8_t *>(tglCSBEngines[e].streamer);
+    if(x && *reinterpret_cast<volatile uint32_t *>(x+0x1C38)){*reinterpret_cast<volatile uint32_t *>(x+0x1C38)=0;applied|=1U<<e;}}
+  } else {
+   for(unsigned e=0;e<6;++e) {
+    auto x=static_cast<uint8_t *>(tglCSBEngines[e].streamer);
+    if(!x || !tglCSBEngines[e].hardwareReady || !g15HostSubmitOrg || !g15HistN[e])continue;
+    const auto &h=g15Hist[e][(g15HistN[e]-1)&31];
+    bool pending=false;
+    for(unsigned i=0;i<4;++i)if(*reinterpret_cast<void **>(x+0x30+i*8))pending=true;
+    if(h.type!='S' || !pending || g15Since(h.t)<2000000ULL)continue;
+    auto src=*reinterpret_cast<IOInterruptEventSource **>(x+0x58);auto wl=src?src->getWorkLoop():nullptr;
+    if(!wl)continue;
+    wl->runAction(g15ResubmitAction,src,x,reinterpret_cast<void *>(static_cast<uintptr_t>(g15LastSubmitFlags[e])));
+    applied|=1U<<e;
+   }
+  }
+  bool won=false;
+  if(applied){g15KickAll();won=g15Progressed(st,from,400);}
+  g15Logf("G15-unstick #%u passo=%u aplicado=%x progresso=%u\n",n,step,applied,won);
+  if(won){g15LogSched("destravado",n,cs);g15LogFlush();return true;}
+ }
+ g15LogFlush();return ok;
+}
+// Teste do canal sem esperar um hang (com sudo: a gravacao usa a credencial de quem chama; sem sudo da 13): `sudo sysctl debug.g15hang=1` registra o estado atual (G15-sched manual) e
+// grava o arquivo; `sysctl debug.g15hang` devolve o codigo da ultima gravacao (0 = gravou, -999 = nunca tentou).
+static int g15HangSysctl SYSCTL_HANDLER_ARGS {
+ int v=g15LogFlushRc;const int e=sysctl_handle_int(oidp,&v,0,req);
+ if(e || !req->newptr)return e;
+ static volatile uint32_t manual=0;const uint32_t n=__sync_add_and_fetch(&manual,1);
+ if(n<=8){g15LogSched("manual",n,0);g15LogFlush();}
+ return 0;
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15hang,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15HangSysctl,"I","");
+static int g15StampBanSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;char s[192];
+ snprintf(s,sizeof(s),"ready %d off %d log %d | timeouts seen %u | completed %u | last idx %d type %u sent %u",g15SignalStampUpdate!=0,
+  g15StampBanOff,g15StampBanLog,g15StampBanSeen,g15StampBanN,static_cast<int>(g15StampBanLastIdx),g15StampBanLastType,g15StampBanLastSent);
+ return sysctl_handle_string(oidp,s,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15stampban,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15StampBanSysctl,"A","");
+static void g15HangSysctlRegister() {
+ static bool done=false;if(done)return;done=true;sysctl_register_oid(&sysctl__debug_g15hang);sysctl_register_oid(&sysctl__debug_g15stampban);
+}
+// Ver o comentario de g15OrgEventTimeout. Le so memoria do driver e HEAD/TAIL do anel (sem forcewake: o anel sobrevive ao RC6).
+// Historico: 24/11 12:36 o finishStamp chamado AQUI travou (o eventTimeout roda com a trava da maquina de eventos presa e o
+// finishStamp do IOAF2 pega a mesma); 24/11 13:05 numa thread_call fora da trava ele reentrou em restart_channel ->
+// eventTimeout -> checkForProgress e deu panic (motor nulo, CR2 0x1c40). 27/11: conclusao como o caminho nativo de display
+// (0x15FC7 -> signalDisplayStampUpdate, chamado de dentro do proprio eventTimeout): grava o slot, sfence e
+// signalStampUpdate (mesmos destinos: cache accel+0x1478, IOAF2 vtable+0x228, signalStampsUpdated), devolve "sem canal".
+static void *g15WrapEventTimeout(void *em,int idx) {
+ using namespace G15StampBan;
+ auto orig=[&]{return reinterpret_cast<void *(*)(void *,int)>(g15OrgEventTimeout)(em,idx);};
+ if(g15StampBanOff || !g15SignalStampUpdate || !g15GetStamps || !g15StampLUT || !g15StampLUTSCI || idx<0 || idx>=static_cast<int>(Indices) || !em)return orig();
+ auto m=static_cast<uint8_t *>(em);
+ auto accel=*reinterpret_cast<uint8_t **>(m+0x10);
+ if(!accel)return orig();
+ const int32_t lo=*reinterpret_cast<int32_t *>(accel+0x11A0),hi=*reinterpret_cast<int32_t *>(accel+0x11A4);
+ const uint64_t flags=*reinterpret_cast<uint64_t *>(accel+0x1190);
+ if((lo<=idx && idx<=hi) || (flags&0x20))return orig();
+ const unsigned type=((flags&0x18000)?g15StampLUTSCI:g15StampLUT)[idx];
+ auto sched=*reinterpret_cast<uint8_t **>(accel+0x1250);
+ auto streamer=(sched && type<6)?*reinterpret_cast<uint8_t **>(sched+0xCA0+type*8):nullptr;
+ bool idle=false,readable=false;uint32_t head=0,tail=0;
+ for(unsigned e=0;e<6 && streamer;++e) {
+  if(tglCSBEngines[e].streamer!=streamer || !tglCSBEngines[e].hardwareReady)continue;
+  TGLCSBIO io(streamer,0);io.acquire();
+  if(!io.bar || !io.pointerReg)break;
+  const uint32_t base=io.pointerReg-0x3A0;
+  tail=*reinterpret_cast<volatile uint32_t *>(io.bar+base+0x30);head=*reinterpret_cast<volatile uint32_t *>(io.bar+base+0x34);
+  readable=true;idle=ringIdle(head,tail);break;
+ }
+ // IOAccelEventMachineFast2 (487.4.4): enviado = getStamp(idx) = *(em+0xFC+idx*24); slot = (*(em+0x28))[idx].
+ const uint32_t sent=*reinterpret_cast<volatile uint32_t *>(m+0xFC+static_cast<size_t>(idx)*24);
+ auto slots=*reinterpret_cast<volatile uint32_t *volatile **>(m+0x28);
+ volatile uint32_t *slot=slots?slots[idx]:nullptr;
+ const uint32_t done=slot?*slot:0;
+ auto task=*reinterpret_cast<void **>(accel+0x150);
+ auto stamps=task?reinterpret_cast<uint8_t *(*)(void *)>(g15GetStamps)(task):nullptr;
+ const void *expected=stamps?stamps+static_cast<size_t>(idx)*64:nullptr;
+ uint64_t nowUs=0;absolutetime_to_nanoseconds(mach_absolute_time(),&nowUs);nowUs/=1000;
+ __sync_add_and_fetch(&g15StampBanSeen,1);
+ auto &l=g15StampLoop[idx];
+ const uint32_t n=observe(l,readable && idle,sent,done,nowUs);
+ if(!n)return orig();
+ Inputs in;in.idx=idx;in.ringReadable=readable;in.ringIdle=idle;in.timeouts=n;
+ in.slot=const_cast<const uint32_t *>(slot);in.expectedSlot=expected;in.sent=sent;in.done=done;in.completed=g15StampBanN;
+ const uint32_t why=blockers(in);
+ g15Logf("G15-stampban idx=%d tipo=%u vezes=%u head=%x tail=%x enviado=%u slot=%u bloqueios=%x\n",idx,type,n,head,tail,sent,done,why);
+ if(why){g15LogFlush();return orig();}
+ l=Loop {};
+ if(g15StampBanLog){g15Logf("G15-stampban idx=%d tipo=%u seria concluido (so registro)\n",idx,type);g15LogFlush();return orig();}
+ *slot=sent;
+ __asm__ volatile("sfence":::"memory");
+ const uint64_t mask=1ULL<<idx;
+ reinterpret_cast<void (*)(void *,const uint64_t *)>(g15SignalStampUpdate)(accel,&mask);
+ g15StampBanLastIdx=static_cast<uint32_t>(idx);g15StampBanLastType=type;g15StampBanLastSent=sent;
+ const uint32_t total=__sync_add_and_fetch(&g15StampBanN,1);
+ g15Logf("G15-stampban idx=%d tipo=%u CONCLUIDO %u->%u (slot+signalStampUpdate), sem reset; total=%u\n",idx,type,done,sent,total);
+ g15LogFlush();
+ return nullptr;
+}
+static void g15LogResetState(void *resetStreamer) {
+ g15ExecWakeRelease();
+ const uint32_t n=++g15ResetLogN;
+ unsigned resetEngine=UINT32_MAX;
+ for(unsigned e=0;e<arrsize(tglCSBEngines);++e)if(tglCSBEngines[e].streamer==resetStreamer)resetEngine=e;
+ for(unsigned e=0;e<arrsize(tglCSBEngines);++e) {
+  auto &eng=tglCSBEngines[e];
+  if(!eng.streamer || !eng.hardwareReady)continue;
+  TGLCSBIO io(eng.streamer,0);io.acquire();
+  const uint32_t hwsTail=*reinterpret_cast<volatile uint32_t *>(io.hwsp+0xBC);
+  const uint32_t ptr=*reinterpret_cast<volatile uint32_t *>(io.bar+io.pointerReg);
+  const uint32_t head=eng.state.head,native=*reinterpret_cast<uint32_t *>(io.streamer+0x1C04);
+  const uint32_t active=*reinterpret_cast<uint32_t *>(io.streamer+0x50);
+  const uint32_t pend=(hwsTail<TGLCSB::Capacity && head<TGLCSB::Capacity)?(hwsTail+TGLCSB::Capacity-head)%TGLCSB::Capacity:99;
+  const uint64_t next=pend && pend!=99?io.readEntry((head+1)%TGLCSB::Capacity):0;
+  // listas de execucao do software: lista l em streamer+0x30+l*16, 2 itens; item->contexto, contexto+0x7C = id
+  uint32_t ids[4];
+  for(unsigned i=0;i<4;++i) {
+   void *item=*reinterpret_cast<void **>(io.streamer+0x30+i*8);
+   auto ctx=item?*reinterpret_cast<uint8_t **>(item):nullptr;
+   ids[i]=!item?0:ctx?*reinterpret_cast<uint32_t *>(ctx+0x7C):0xFFFFFFFF;
+  }
+  const uint64_t since=g15LastCSBT[e]?g15Since(g15LastCSBT[e])/1000:UINT64_MAX;
+  g15Logf("G15-gpureset #%u e=%u(reset=%u) head=%u native=%u hwsTail=%u ptr=%x pend=%u next=%llx act=%u "
+   "el0=%x,%x el1=%x,%x csbMs=%llu consumed=%llu err=%u asleep=%x\n",
+   n,e,resetEngine,head,native,hwsTail,ptr,pend,next,active,ids[0],ids[1],ids[2],ids[3],since,eng.consumed,
+   static_cast<unsigned>(eng.state.error),(unsigned)g15GpuAsleep);
+ }
+}
+// G15 (16/11): contexto culpado do CCS (Preview/Vision): o reset pula o pedido que travou, mas o app manda o proximo e o
+// CCS trava de novo (16/11 18:11: ctx 0x19e, 4 resets seguidos, reboot). Como o i915 (contexto banido), quem estava no CCS
+// num reset entra na lista; cada envio dele ao CCS vira so a escrita do stamp (mesma sequencia do processGPUReset da Apple:
+// beginReset, resetRing, resubmitStampToRing, updateRingTail, forca restauracao, endReset). O app recebe os pedidos como
+// concluidos sem resultado. Lista por ponteiro+id (contexto liberado nao herda). Log G15-ccsban / G15-ccsskip.
+static struct {void *ctx;uint32_t id;void *task;uint64_t t;} g15CcsBan[8];static uint32_t g15CcsBanN=0;static volatile uint32_t g15CcsSkipN=0;
+static uint8_t *g15CcsItemCtx(uint8_t *st,unsigned list,unsigned j) {
+ auto item=*reinterpret_cast<uint8_t **>(st+0x30+(list&1)*16+j*8);return item?*reinterpret_cast<uint8_t **>(item):nullptr;
+}
+static bool g15CcsBanned(uint8_t *c) {
+ if(!c)return false;const uint32_t id=*reinterpret_cast<uint32_t *>(c+0x7C);
+ auto task=*reinterpret_cast<void **>(c+0x58);       // IGAccelTask do contexto (um por processo)
+ for(unsigned i=0;i<arrsize(g15CcsBan);++i) {
+  if(g15CcsBan[i].ctx==c && g15CcsBan[i].id==id)return true;
+  // 16/11 19:32: o Preview cria contextos novos e trava de novo (0x12e, depois 0x13a 9 s depois): o banimento vale para
+  // todos os contextos da mesma tarefa por 2 min depois do hang (a tarefa liberada pode ter o endereco reaproveitado)
+  if(task && g15CcsBan[i].task==task && g15CcsBan[i].t && g15Since(g15CcsBan[i].t)<120000000ULL)return true;
+ }
+ return false;
+}
+static void g15CcsBanFromReset(void *streamer) {
+ auto st=static_cast<uint8_t *>(streamer);
+ if(g15CcsResetOff || !g15RingStamp || streamer!=tglCSBEngines[1].streamer)return;
+ auto c=g15CcsItemCtx(st,*reinterpret_cast<uint32_t *>(st+0x50),0);
+ if(!c || g15CcsBanned(c))return;
+ const uint32_t id=*reinterpret_cast<uint32_t *>(c+0x7C);
+ // so o culpado de verdade: no reset que a Apple faz do proprio CCS (veredito dela) ou, no nosso (reset do RCS), se o CCS
+ // estava sem evento de CSB ha mais de 2 s ANTES do GDRST (o reset gera eventos em todos os motores; g15CcsQuietMs)
+ uint32_t quiet=g15CcsQuietMs;
+ if(g15CcsQuietCheckT && g15Since(g15CcsQuietCheckT)<15000000ULL && g15CcsQuietCheckMs>quiet)quiet=g15CcsQuietCheckMs;
+ if(g15CcsOurs && quiet<2000){g15Logf("G15-ccsban ctx=%x ignorado: CCS ativo ha %u ms antes do reset\n",id,quiet);return;}
+ g15CcsBan[g15CcsBanN%arrsize(g15CcsBan)]={c,id,*reinterpret_cast<void **>(c+0x58),mach_absolute_time()};++g15CcsBanN;
+ g15Logf("G15-ccsban #%u ctx=%x quieto=%ums\n",g15CcsBanN,id,quiet);
+}
+// 16/11 20:30 (PRM TGL Vol14, "Multicontext preemption tests hang with sampler, sc & hdc not done": Disable GSYNC).
+// GSYNC = 0xB0A0 bit 2 (kern_tgl_gsync.hpp). So com -wex-g15-gsync: aplicado no 1o envio depois do boot (com forcewake);
+// a copia do g15WrapResetEngine o devolve depois de um reset.
+static volatile uint32_t g15GsyncDone=0;
+static void g15GsyncApply(void *streamer) {
+ if(!g15GsyncOn || g15GsyncDone || !streamer || streamer!=tglCSBEngines[0].streamer)return;
+ if(!__sync_bool_compare_and_swap(&g15GsyncDone,0,1))return;
+ TGLCSBIO io(streamer,0);io.acquire();
+ auto reg=reinterpret_cast<volatile uint32_t *>(io.bar+0xB0A0);const uint32_t v=*reg;uint32_t after=v;
+ if(!(v&0xFF800001U) && !(v&4)){*reg=v|4;after=*reg;}
+ g15Logf("G15-gsync B0A0 %x->%x\n",v,after);
+ g15GsyncN=after; // sem setProperty: o envio pode rodar em contexto de interrupcao (aloca e pode bloquear)
+}
+static void g15BanSkip(void *streamer,uint32_t flags) {
+ auto st=static_cast<uint8_t *>(streamer);
+ if(!g15CcsBanN || !g15RingStamp || streamer!=tglCSBEngines[1].streamer)return;
+ const uint32_t act=*reinterpret_cast<uint32_t *>(st+0x50)&1;const unsigned next=1-act;
+ for(unsigned j=0;j<2;++j) {
+  auto item=*reinterpret_cast<uint8_t **>(st+0x30+next*16+j*8);auto c=item?*reinterpret_cast<uint8_t **>(item):nullptr;
+  if(!g15CcsBanned(c))continue;
+  // fora do reset (flags 0x80), so com o contexto fora da lista em execucao: anel de quem roda nao se mexe
+  // reenvio do reset (flags 0x80): o processGPUReset da Apple acabou de pular o pedido culpado; nada a fazer
+  if(flags&0x80)continue;
+  if(g15CcsItemCtx(st,act,0)==c || g15CcsItemCtx(st,act,1)==c)continue;
+  auto sh=*reinterpret_cast<uint8_t **>(c+0xB8);auto ring=sh?*reinterpret_cast<uint8_t **>(sh+0x130):nullptr;
+  if(!ring || ring[0x40]!=1)continue;
+  uint32_t tail=0;
+  reinterpret_cast<void (*)(void *)>(g15CtxBeginReset)(c);
+  reinterpret_cast<void (*)(void *)>(g15RingReset)(ring);
+  reinterpret_cast<void (*)(void *,uint32_t,uint32_t *)>(g15RingStamp)(ring,*reinterpret_cast<uint32_t *>(item+0x18),&tail);
+  reinterpret_cast<void (*)(void *,uint32_t)>(g15CtxUpdateTail)(c,tail);
+  c[0xC9]=1;
+  reinterpret_cast<void (*)(void *)>(g15CtxEndReset)(c);
+  const uint32_t n=__sync_add_and_fetch(&g15CcsSkipN,1);
+  if(n<=16 || !(n&63))g15Logf("G15-ccsskip #%u ctx=%x stamp=%x flags=%x\n",n,*reinterpret_cast<uint32_t *>(c+0x7C),*reinterpret_cast<uint32_t *>(item+0x18),flags);
+ }
+}
+// G15 (16/11 20:40): o processGPUReset da Apple marca com 0x8 (entrada +0x1C) os pedidos do contexto culpado ainda na fila
+// (nao enviados) e o evalWorkQueues pula essas entradas: nunca vao ao anel nem sao retirados, o IOAccel segue esperando os
+// stamps e o checkForProgress acusa hang com o CCS ocioso (20:20, 2o ciclo). Para contexto banido: tira o 0x8 e chuta o
+// despacho; no envio, o g15BanSkip transforma cada um em so o stamp, e eles sao concluidos (o app recebe sem resultado).
+// Fila do anel: *(streamer+0x20)+0xAA0+anel[0x38]*8; entradas de 32 bytes de [0x4000] (retirada) a [0x4048] (fim), mod 512;
+// entrada+0 = contexto, +0x1C = flags (como no processGPUReset/evalWorkQueues da Apple).
+static void g15CcsUnblockBanned(void *streamer) {
+ auto st=static_cast<uint8_t *>(streamer);
+ if(!g15CcsBanN || !g15RingStamp || streamer!=tglCSBEngines[1].streamer)return;
+ auto owner=*reinterpret_cast<uint8_t **>(st+0x20);if(!owner)return;
+ unsigned freed=0,scanned=0;
+ for(unsigned b=0;b<arrsize(g15CcsBan);++b) {
+  auto c=static_cast<uint8_t *>(g15CcsBan[b].ctx);if(!c || !g15CcsBanned(c))continue;
+  auto sh=*reinterpret_cast<uint8_t **>(c+0xB8);auto ring=sh?*reinterpret_cast<uint8_t **>(sh+0x130):nullptr;
+  if(!ring || ring[0x40]!=1)continue;
+  const int idx=*reinterpret_cast<int32_t *>(ring+0x38);if(idx<0 || idx>63)continue;
+  auto q=*reinterpret_cast<uint8_t **>(owner+0xAA0+idx*8);if(!q)continue;
+  uint64_t i=*reinterpret_cast<uint64_t *>(q+0x4000)&0x1FF;const uint64_t end=*reinterpret_cast<uint64_t *>(q+0x4048)&0x1FF;
+  for(unsigned n=0;i!=end && n<512;++n,i=(i+1)&0x1FF) {
+   auto e=q+i*32;++scanned;
+   auto ec=*reinterpret_cast<uint8_t **>(e);auto fl=reinterpret_cast<uint32_t *>(e+0x1C);
+   if(ec && g15CcsBanned(ec) && (*fl&8)){*fl&=~8U;++freed;}
+  }
+ }
+ if(freed || scanned)g15Logf("G15-ccsunblock liberados=%u vistos=%u\n",freed,scanned);
+ if(freed)g15KickAll();
+}
 void XE::wrapTGLCSBReset(void *streamer) {
+ g15CcsBanFromReset(streamer);
+ g15LogResetState(streamer);g15LogHist("reset",g15ResetLogN);if(g15ResetLogN<=24)g15LogFlush();
  tglCSBInitialize(streamer);
  FunctionCast(wrapTGLCSBReset,callbackXE->orgTGLCSBReset)(streamer);
+ g15CcsUnblockBanned(streamer);
+}
+// G15 (16/11): hang do CCS (Preview/Vision: GPGPU_WALKER que nao termina). O detector da Apple culpa o RCS; o
+// resetGraphicsEngine do RCS escreve o GDRST, que zera tambem o CCS (modo 0, ACTHD 0: dominio de reset compartilhado), mas so
+// o motor culpado passa pelo resto do reset da Apple: salvar os registradores do anel (tabela em anel+0x78) antes do GDRST,
+// restaura-los depois e o processGPUReset do streamer (que pula o pedido culpado com resubmitStampToRing e reenvia o resto).
+// O CCS ficava sem isso: o contexto culpado era reenviado e travava de novo a cada reset, ate o watchdog do WindowServer.
+// Aqui, com o RCS sendo resetado e o CCS com trabalho, fazemos no CCS os mesmos tres passos com o codigo e as tabelas da
+// Apple, so se o GDRST de fato zerou o CCS (modo 0 depois). Registro G15CcsReset = {gancho, vezes}; log G15-ccsreset.
+static void g15SaveResetRegs(uint8_t *ring) {
+ auto tab=*reinterpret_cast<uint8_t **>(ring+0x78);auto base=*reinterpret_cast<volatile uint8_t **>(ring+0x50);
+ if(!tab || !base)return;const uint64_t n=*reinterpret_cast<uint64_t *>(tab);auto e=*reinterpret_cast<uint8_t **>(tab+0x10);
+ for(uint64_t i=0;e && i<n && i<256;++i,e+=0x24)
+  *reinterpret_cast<uint32_t *>(e+4)=*reinterpret_cast<volatile uint32_t *>(base+*reinterpret_cast<uint32_t *>(e));
+}
+static uint32_t g15RestoreResetRegs(uint8_t *ring) {
+ auto tab=*reinterpret_cast<uint8_t **>(ring+0x78);auto base=*reinterpret_cast<volatile uint8_t **>(ring+0x50);
+ auto accel=*reinterpret_cast<void **>(ring+0x10);
+ if(!tab || !base || !accel)return 0;const uint64_t n=*reinterpret_cast<uint64_t *>(tab);auto e=*reinterpret_cast<uint8_t **>(tab+0x10);
+ uint32_t k=0;
+ for(uint64_t i=0;e && i<n && i<256;++i,e+=0x24,++k) {
+  const uint32_t reg=*reinterpret_cast<uint32_t *>(e);uint32_t v=*reinterpret_cast<uint32_t *>(e+4);
+  const uint32_t d=reinterpret_cast<uint32_t (*)(void *,uint32_t)>(g15GetDefaultReset)(accel,reg);if(d)v=d;
+  if(e[8])v|=0xFFFF0000U;
+  *reinterpret_cast<volatile uint32_t *>(base+reg)=v;
+ }
+ return k;
+}
+static bool g15WrapResetEngine(void *ring,void *ctx) {
+ if(!g15CcsSwReset) {
+  // 16/11 19:30: RCS e CCS dividem o dominio de reset (GDRST render). O reset de um zera os registradores do outro
+  // (HWS_PGA, modo, ...), mais o RCU_MODE e as listas FORCE_TO_NONPRIV, e a Apple so trata o motor que culpou: o outro fica
+  // morto ate o proprio reset dele, que salva e restaura os zeros (cascata ate o watchdog). Como o i915 faz com dominio
+  // compartilhado: copia dos registradores de anel dos dois enquanto saudaveis; depois do reset de um, o outro recebe a
+  // copia de volta e passa pelo processGPUReset da Apple (pula o pedido em curso e reenvia o resto). Logs G15-rcufix,
+  // G15-pair, G15-ccsprep.
+  auto r0=static_cast<uint8_t *>(ring);const unsigned eng=r0?r0[0x40]:99;
+  if(eng>1)return reinterpret_cast<bool (*)(void *,void *)>(g15OrgResetEngine)(ring,ctx);
+  auto rst=static_cast<uint8_t *>(tglCSBEngines[0].streamer);
+  if(!rst)return reinterpret_cast<bool (*)(void *,void *)>(g15OrgResetEngine)(ring,ctx);
+  TGLCSBIO io(rst,0);io.acquire();
+  auto rd=[&](uint32_t g){return *reinterpret_cast<volatile uint32_t *>(io.bar+g);};
+  auto wr=[&](uint32_t g,uint32_t v){*reinterpret_cast<volatile uint32_t *>(io.bar+g)=v;};
+  uint32_t hwsReg[2]={0,0};
+  for(unsigned e=0;e<2;++e) {
+   auto st=static_cast<uint8_t *>(tglCSBEngines[e].streamer);if(!st || !tglCSBEngines[e].hardwareReady)continue;
+   TGLCSBIO x(st,0);hwsReg[e]=x.pointerReg-0x3A0+0x80;
+   // anel do motor: o que esta sendo resetado, ou o de um contexto nas listas, ou o ultimo conhecido
+   uint8_t *cr=(e==eng)?r0:nullptr;
+   for(unsigned l=0;l<2 && !cr;++l)for(unsigned k=0;k<2 && !cr;++k) {
+    auto c=g15CcsItemCtx(st,l,k);auto sh=c?*reinterpret_cast<uint8_t **>(c+0xB8):nullptr;
+    auto y=sh?*reinterpret_cast<uint8_t **>(sh+0x130):nullptr;if(y && y[0x40]==e)cr=y;
+   }
+   if(!cr)cr=g15PairSnap[e].ring;if(!cr)continue;g15PairSnap[e].ring=cr;
+   auto tab=*reinterpret_cast<uint8_t **>(cr+0x78);
+   if(tab && rd(hwsReg[e])) {        // saudavel: copia
+    const uint64_t n=*reinterpret_cast<uint64_t *>(tab);auto t=*reinterpret_cast<uint8_t **>(tab+0x10);unsigned m=0;
+    for(uint64_t q=0;t && q<n && m<16;++q,t+=0x24){const uint32_t reg=*reinterpret_cast<uint32_t *>(t);
+     g15PairSnap[e].reg[m]=reg;g15PairSnap[e].val[m]=rd(reg);g15PairSnap[e].masked[m]=t[8]!=0;++m;}
+    g15PairSnap[e].n=m;
+   } else if(e==eng && g15PairSnap[e].n && !rd(hwsReg[e])) {   // a Apple vai salvar zeros: devolve a copia antes
+    for(unsigned q=0;q<g15PairSnap[e].n;++q)wr(g15PairSnap[e].reg[q],g15PairSnap[e].val[q]|(g15PairSnap[e].masked[q]?0xFFFF0000U:0));
+    const uint32_t n=__sync_add_and_fetch(&g15CcsResetN,1);
+    if(n<=16)g15Logf("G15-ccsprep #%u e=%u regs=%u hws=%x\n",n,e,g15PairSnap[e].n,rd(hwsReg[e]));
+   }
+  }
+  if(rd(0x24D8)==0xB134) {
+   g15RcuSnap[0]=rd(0x14800);for(unsigned q=0;q<12;++q){g15RcuSnap[1+q]=rd(0x24D0+q*4);g15RcuSnap[13+q]=rd(0x1A4D0+q*4);}
+   // 16/11 20:30 (PRM TGL Vol14): FFDOP (0x20EC, mascarado; o WEX desliga o clock gating na partida: "AMFS Evaluate via
+   // Compute CS hangs if FFDOP clk gating is enabled"), GSYNC (0xB0A0) e LNCF MOCS 0xB020..0xB09C ("LNCF MOCS settings are
+   // cleared on soft reset of RCS/POCS/CCS ... the driver needs to reprogram LNCFCMOCS0 to LNCFCMOCS31")
+   g15RcuSnap2[0]=rd(0x20EC);g15RcuSnap2[1]=rd(0xB0A0);for(unsigned q=0;q<32;++q)g15RcuSnap2[2+q]=rd(0xB020+q*4);
+   g15RcuSnapOk=true;
+  }
+  if(eng==0 || eng==1) { // silencio do CCS antes do GDRST (para o banimento no par)
+   const uint64_t q=g15LastCSBT[1]?g15Since(g15LastCSBT[1])/1000:UINT32_MAX;g15CcsQuietMs=q>UINT32_MAX?UINT32_MAX:static_cast<uint32_t>(q);
+  }
+  const bool done=reinterpret_cast<bool (*)(void *,void *)>(g15OrgResetEngine)(ring,ctx);
+  if(!done)return done;
+  if(g15RcuSnapOk) {
+   const uint32_t rcu0=rd(0x14800),np0=rd(0x24D8),cnp0=rd(0x1A4D0);
+   if((rcu0&1)!=(g15RcuSnap[0]&1))wr(0x14800,0x10000U|(g15RcuSnap[0]&1));
+   for(unsigned q=0;q<12;++q){if(rd(0x24D0+q*4)!=g15RcuSnap[1+q])wr(0x24D0+q*4,g15RcuSnap[1+q]);
+    if(rd(0x1A4D0+q*4)!=g15RcuSnap[13+q])wr(0x1A4D0+q*4,g15RcuSnap[13+q]);}
+   const uint32_t ff0=rd(0x20EC),gs0=rd(0xB0A0);unsigned mocs=0;
+   if((ff0&0xFFFF)!=(g15RcuSnap2[0]&0xFFFF))wr(0x20EC,0xFFFF0000U|(g15RcuSnap2[0]&0xFFFF));
+   if(!(gs0&0xFF800001U) && gs0!=g15RcuSnap2[1])wr(0xB0A0,g15RcuSnap2[1]);
+   for(unsigned q=0;q<32;++q)if(rd(0xB020+q*4)!=g15RcuSnap2[2+q]){wr(0xB020+q*4,g15RcuSnap2[2+q]);++mocs;}
+   g15Logf("G15-rcufix2 e=%u ffdop=%x->%x gsync=%x->%x mocs=%u\n",eng,ff0,rd(0x20EC),gs0,rd(0xB0A0),mocs);
+   const uint32_t n=__sync_add_and_fetch(&g15RcuFixN,1);
+   if(n<=16)g15Logf("G15-rcufix #%u e=%u rcu=%x->%x np24d8=%x->%x np1a4d0=%x->%x\n",n,eng,rcu0,rd(0x14800),np0,rd(0x24D8),cnp0,rd(0x1A4D0));
+  }
+  // o outro motor do dominio: se ficou zerado, recebe a copia e o processGPUReset da Apple
+  const unsigned o=1-eng;auto ost=static_cast<uint8_t *>(tglCSBEngines[o].streamer);
+  if(ost && tglCSBEngines[o].hardwareReady && hwsReg[o] && !rd(hwsReg[o]) && g15PairSnap[o].n) {
+   for(unsigned q=0;q<g15PairSnap[o].n;++q)wr(g15PairSnap[o].reg[q],g15PairSnap[o].val[q]|(g15PairSnap[o].masked[q]?0xFFFF0000U:0));
+   const bool work=g15CcsItemCtx(ost,*reinterpret_cast<uint32_t *>(ost+0x50),0)!=nullptr;
+   const uint32_t n=__sync_add_and_fetch(&g15CcsResetN,1);
+   if(n<=16)g15Logf("G15-pair #%u reset=%u outro=%u regs=%u hws=%x trabalho=%u quieto=%ums\n",n,eng,o,g15PairSnap[o].n,rd(hwsReg[o]),work,g15CcsQuietMs);
+   if(work) {
+    g15CcsOurs=true;
+    reinterpret_cast<void (*)(void *)>(g15StreamerReset)(ost); // = wrapTGLCSBReset (rota) -> processGPUReset da Apple
+    g15CcsOurs=false;
+   }
+  }
+  return done;
+ }
+ auto r=static_cast<uint8_t *>(ring);
+ uint8_t *ccsRing=nullptr,*ccsCtx=nullptr;void *ccsStreamer=nullptr;uint32_t ccsBase=0;
+ if(r && r[0x40]==0) {
+  auto &eng=tglCSBEngines[1];auto st=static_cast<uint8_t *>(eng.streamer);
+  if(st && eng.hardwareReady) {
+   const uint32_t act=*reinterpret_cast<uint32_t *>(st+0x50)&1;
+   auto item=*reinterpret_cast<uint8_t **>(st+0x30+act*16);
+   auto c=item?*reinterpret_cast<uint8_t **>(item):nullptr;
+   auto sh=c?*reinterpret_cast<uint8_t **>(c+0xB8):nullptr;
+   auto cr=sh?*reinterpret_cast<uint8_t **>(sh+0x130):nullptr;
+   if(cr && cr!=r && cr[0x40]==1 && *reinterpret_cast<void **>(cr+0x10)==*reinterpret_cast<void **>(r+0x10)) {
+    TGLCSBIO io(st,0);ccsBase=io.pointerReg-0x3A0;ccsRing=cr;ccsCtx=c;ccsStreamer=st;
+   }
+  }
+ }
+ if(ccsRing) {
+  TGLCSBIO io(ccsStreamer,0);io.acquire();g15SaveResetRegs(ccsRing);
+  const uint64_t q=g15LastCSBT[1]?g15Since(g15LastCSBT[1])/1000:UINT32_MAX;g15CcsQuietMs=q>UINT32_MAX?UINT32_MAX:static_cast<uint32_t>(q);
+ }
+ const bool done=reinterpret_cast<bool (*)(void *,void *)>(g15OrgResetEngine)(ring,ctx);
+ if(!done || !ccsRing)return done;
+ TGLCSBIO io(ccsStreamer,0);io.acquire();
+ const uint32_t mode=*reinterpret_cast<volatile uint32_t *>(io.bar+ccsBase+0x29C);
+ const uint32_t n=__sync_add_and_fetch(&g15CcsResetN,1);
+ const uint32_t id=*reinterpret_cast<uint32_t *>(ccsCtx+0x7C);
+ if(mode) {
+  g15Logf("G15-ccsreset #%u ctx=%x modo=%x: CCS nao foi zerado, nada feito\n",n,id,mode);g15LogFlush();return done;
+ }
+ const uint32_t k=g15RestoreResetRegs(ccsRing);
+ g15Logf("G15-ccsreset #%u ctx=%x regs=%u quieto=%ums modo=%x\n",n,id,k,g15CcsQuietMs,*reinterpret_cast<volatile uint32_t *>(io.bar+ccsBase+0x29C));
+ g15CcsOurs=true;
+ reinterpret_cast<void (*)(void *)>(g15StreamerReset)(ccsStreamer); // = wrapTGLCSBReset (rota) -> processGPUReset da Apple
+ g15CcsOurs=false;
+ uint32_t rv[4]={1,n,g15CcsBanN,g15CcsSkipN};IORegistryEntry::getRegistryRoot()->setProperty("G15CcsReset",rv,sizeof(rv));
+ return done;
 }
 void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
- TGLCSBIO io(streamer,flags);auto &engine=tglCSBEngines[io.engine];
+ g15CSBSinceSleep++;g15CSBSinceReset++;g15CSBTotal++;
+ // G15 (08/11): entre o systemWillSleep e o resetOnWake nao ha trabalho valido na GPU; os eventos que chegam (com a
+ // pagina de status velha/invalida) derrubavam o despertar (r113). Descarta; o resetOnWake reinicializa o CSB.
+ TGLCSBIO io(streamer,flags);
+ if(io.engine<6)g15LastCSBT[io.engine]=mach_absolute_time();
+ if(g15GpuAsleep&(1U<<io.engine)){g15CSBDropped++;return;}auto &engine=tglCSBEngines[io.engine];
  if (engine.streamer!=streamer ||
   *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)!=engine.state.head)
   PANIC("igfx","CSB12 native/software head mismatch e=%u",io.engine);
@@ -16390,6 +18817,40 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
    case TGLCSB::Handler::ActiveToIdle: handler=3;break;
    default: return false;
   }
+  const uint32_t g15h=g15HistAdd(io.engine,'C',sample.raw,static_cast<uint8_t>(handler),io.streamer);
+  // G15 (08/11): nos primeiros 30 s depois do resetOnWake, o 1o evento de troca de contexto chegava sem item na lista
+  // ativa (EL-null) ou com outro contexto (ID-mismatch) e o validador nativo dava panic. Pre-valida como o
+  // ContextStatusBufferValidate da Apple (lista em streamer+0x30+ativo*16; item->contexto+0x7C == id do evento) e,
+  // nessa janela, descarta o evento velho (contador g15CSBStale) em vez de derrubar o sistema.
+  if (g15WillSleepN && g15Since(g15ResetWakeT)<30000000ULL) {
+   const auto active=*reinterpret_cast<uint32_t *>(io.streamer+0x50);
+   const uint32_t want=(entry.identity>>5)&0x7FF;
+   // id do contexto do 1o item da lista l (UINT32_MAX = sem item/contexto)
+   auto listId=[&](uint32_t l)->uint32_t {
+    if (l>1) return UINT32_MAX;
+    void *item=*reinterpret_cast<void **>(io.streamer+0x30+l*16);
+    if (!item) return UINT32_MAX;
+    auto ctx=*reinterpret_cast<uint8_t **>(item);
+    return ctx ? *reinterpret_cast<uint32_t *>(ctx+0x7C) : UINT32_MAX;
+   };
+   bool stale=false;uint32_t fixed=0;
+   const uint32_t idA=listId(active),idB=listId(active^1);
+   if (handler==1 || handler==3) {
+    if (idA!=want) {
+     // G15 (09/11, teste 11): os eventos reprovados eram REAIS (stamps pendentes com o ring ocioso no gpuRestart).
+     // Se o evento bate com a OUTRA lista, o indice ativo ficou defasado no despertar: corrige e entrega.
+     if (active<2 && idB==want) {*reinterpret_cast<uint32_t *>(io.streamer+0x50)=active^1;fixed=1;g15CSBFixed++;}
+     else stale=true;
+    }
+   } else if (handler==2) {
+    stale=active>1 || !*reinterpret_cast<void **>(io.streamer+0x38+active*16);
+   }
+   if ((stale || fixed) && g15StaleN<8) {
+    auto r=g15StaleLog[g15StaleN++];r[0]=handler;r[1]=active;r[2]=want;r[3]=idA;r[4]=idB;r[5]=fixed|(stale<<1);
+    r[6]=entry.flags;r[7]=io.engine;
+   }
+   if (stale) {g15CSBStale++;++engine.consumed;g15HistDone(io.engine,g15h,io.streamer,'D');return true;}
+  }
   // Original validators still run inside handlers. No manufactured legacy
   // flags, forced bank promotion, or pretend completion for unsupported waits.
   if (TGLCSB::nativeSemaphoreWait(event) &&
@@ -16407,6 +18868,14 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
    }
   }
   tglCSBMethods[handler](streamer,&entry);
+  g15HistDone(io.engine,g15h,io.streamer);
+  if(handler==3 && (io.engine==0 ? g15ExecWake!=0 : (g15ExecWakeMask&(1U<<io.engine))!=0)) { // G15: motor ocioso (nenhuma lista ativa nem pendente) -> solta
+   bool idle=true;
+   for(unsigned i=0;i<4;++i)if(*reinterpret_cast<void **>(io.streamer+0x30+i*8))idle=false;
+   if(idle){if(io.engine==0)g15ExecWakeReleaseRcs();else g15ExecWakeReleaseE(io.engine);}
+   else {g15ExecWakeTries=0;g15ExecWakeArm();}
+  }
+  g15ExecWakeSweep();
   if (record) {
    // Existing fixed history: native return and resulting banks, no MMIO/wait.
    uint64_t banks[12];tglHostBanks(io.streamer,banks);
@@ -17030,6 +19499,7 @@ void XE::wrapTGLHostCSB(void *streamer,uint32_t *entry,uint32_t *index) {
 // Both routes run only AFTER the native validator has rejected list state.
 // Preserve failure, enriching the persisted panic rather than suppressing it.
 static void tglHostCSBFatal(const char *reason,const uint32_t *entry,void *failedStreamer) {
+ g15SleepPanic(reason,entry);
  if(!tglFatalLogStorage.claim())PANIC("igfx","concurrent CSB fatal: %s entry=%x:%x",reason,entry?entry[1]:0,entry?entry[0]:0);
  uint64_t before=0,writes=0,immediate=0,finalBad=0;
  for (uint32_t i=0;i<tglHost.maps && i<arrsize(tglHost.map);++i) {
@@ -17135,6 +19605,8 @@ static bool tglRPCSPowerSerialize(void *,void *,OSSerialize *serializer) {
 }
 
 void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
+ if (tglCSB12Enabled) g15BanSkip(streamer,flags); // G15 (16/11): contexto banido do CCS vira so o stamp
+ if (tglCSB12Enabled) g15GsyncApply(streamer);
  if (callbackXE->adlnDetected) {
   auto owner=*reinterpret_cast<void **>(static_cast<uint8_t *>(streamer)+0x10);
   if (!adlnNativeIRQPrerequisites(owner,true))
@@ -17151,6 +19623,8 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
   // interrupt client used by CSB reads has no nesting count. Restrict this
   // correction to the verified multithreaded wake path, with skip disabled.
   if (io.engine==0 && (nativeFlags&0x1800)==0x800) renderWakeOwner=io.owner;
+  // G15: demais motores seguram os 3 dominios do 1o envio ate o ActiveToIdle com as listas vazias (ver g15ExecWakeMask).
+  else if (io.engine!=0 && (nativeFlags&0x1800)==0x800) g15ExecWakeTakeE(io.engine,io.owner);
  }
  auto x=static_cast<uint8_t *>(streamer); uint32_t n=arrsize(tglHost.submit);
  if (tglHost.owner && *reinterpret_cast<void **>(x+0x10)==tglHost.owner)
@@ -17220,6 +19694,14 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
    __atomic_store_n(&tglCPSCounts[9],ptr,__ATOMIC_RELAXED);
    const auto expected=__atomic_load_n(&tglCPSCounts[3],__ATOMIC_RELAXED);
    __atomic_fetch_add(&tglCPSCounts[ptr==expected?10:11],1,__ATOMIC_RELAXED);
+   if(ptr==expected) {
+    const auto sm=*reinterpret_cast<volatile uint32_t *>(b+0xE18C);
+    __atomic_fetch_add(&g15CtxWaStat[0],1,__ATOMIC_RELAXED);
+    if(sm!=UINT32_MAX && (sm&0x8000))__atomic_fetch_add(&g15CtxWaStat[1],1,__ATOMIC_RELAXED);
+    __atomic_store_n(&g15CtxWaStat[2],sm,__ATOMIC_RELAXED);
+    __atomic_store_n(&g15CtxWaStat[3],*reinterpret_cast<volatile uint32_t *>(b+0x7018),__ATOMIC_RELAXED);
+    __atomic_store_n(&g15CtxWaStat[4],*reinterpret_cast<volatile uint32_t *>(b+0x7300),__ATOMIC_RELAXED);
+   } else __atomic_fetch_add(&g15CtxWaStat[5],1,__ATOMIC_RELAXED);
    __atomic_fetch_add(&tglCPSCounts[(v&0x200)?6:7],1,__ATOMIC_RELAXED);
    __atomic_fetch_add(&tglCPSCounts[5],1,__ATOMIC_RELAXED);
   }
@@ -17280,7 +19762,18 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
    reinterpret_cast<uint64_t>(streamer),tglCSBEngines[0].resets,read,force);
  } else if(tglSameTailEnabled && streamer==tglCSBEngines[0].streamer)tglSameTailState.previous={};
  if(renderWakeOwner)tglSubmitHistoryRecord(renderWakeOwner,streamer,n,0);
+ unsigned g15e=6;for(unsigned i=0;i<6;++i)if(tglCSBEngines[i].streamer==streamer)g15e=i;
+ const uint32_t g15h=g15HistAdd(g15e,'S',flags,0,static_cast<uint8_t *>(streamer));
+ if(g15e<6)g15LastSubmitFlags[g15e]=flags;
+ // G15: de novo depois do 'S' no historico (a varredura pode ter soltado entre a 1a tentativa e o registro do envio).
+ if(g15e>=1 && g15e<6 && (g15ExecWakeMask&(1U<<g15e))==0 && tglCSB12Enabled) {
+  auto o=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(streamer)+0x10);uint64_t nf=0;if(o)memcpy(&nf,o+0x1190,sizeof(nf));
+  if((nf&0x1800)==0x800)g15ExecWakeTakeE(g15e,o);
+ }
+ g15ExecWakeSweep();
+ g15HostSubmitOrg=callbackXE->orgTGLHostSubmit;
  FunctionCast(wrapTGLHostSubmit,callbackXE->orgTGLHostSubmit)(streamer,flags);
+ g15HistDone(g15e,g15h,static_cast<uint8_t *>(streamer));
  if(renderWakeOwner)tglSubmitHistoryRecord(renderWakeOwner,streamer,n,1);
  adlnQueueTraceSubmitFinish(queueTraceMask,renderWakeOwner);
  if(executionSlot!=UINT32_MAX) {
@@ -17301,7 +19794,11 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
   static uint32_t retained;
   const bool keep=checkKernelArgument("-wex-tgl-hold-render-wake") &&
    __atomic_exchange_n(&retained,1U,__ATOMIC_RELAXED)==0;
+  g15ExecWakeArgs();
+  // G15: o 1o envio com o RCS ocioso fica com a referencia ate o ActiveToIdle (ver g15ExecWake).
+  const bool g15keep=!keep && !g15ExecWakeOff && __sync_bool_compare_and_swap(&g15ExecWake,0,1);
   if (keep) IORegistryEntry::getRegistryRoot()->setProperty("TGLRenderWakeLifetimeTrial",309,32);
+  else if (g15keep) {g15ExecWakeOwner=renderWakeOwner;++g15ExecWakeTakes;}
   else tglCSBForceWake[0](renderWakeOwner,false,1);
   if (n<arrsize(tglHost.submit)) tglHost.submit[n].q[114]=*reinterpret_cast<volatile uint32_t *>(renderWakeOwner+0x1290);
  }
@@ -18230,7 +20727,8 @@ uint32_t XE::wrapTGLMailboxRead(void *controller, uint32_t command) {
  TGLPcodeWait io;
  TGLPcodeGate::Lease<TGLPcodeWait> lease(tglPcodeGate,io,reinterpret_cast<uintptr_t>(current_thread()),TGLPcodeGate::Wait::Sleep1ms);
  if (!lease.acquired()) { __atomic_fetch_add(&tglPcodeGateFailures[0],1,__ATOMIC_RELAXED);return 0; }
- return FunctionCast(wrapTGLMailboxRead,self->orgTGLMailboxRead)(controller,command);
+ const uint32_t r=FunctionCast(wrapTGLMailboxRead,self->orgTGLMailboxRead)(controller,command);
+ g15PcRec(0,command,0,r); return r;
 }
 
 uint32_t XE::wrapTGLMailboxReadData(void *controller, uint32_t command, uint32_t data) {
@@ -18239,7 +20737,8 @@ uint32_t XE::wrapTGLMailboxReadData(void *controller, uint32_t command, uint32_t
  TGLPcodeWait io;
  TGLPcodeGate::Lease<TGLPcodeWait> lease(tglPcodeGate,io,reinterpret_cast<uintptr_t>(current_thread()),TGLPcodeGate::Wait::Sleep1ms);
  if (!lease.acquired()) { __atomic_fetch_add(&tglPcodeGateFailures[1],1,__ATOMIC_RELAXED);return 0; }
- return FunctionCast(wrapTGLMailboxReadData,self->orgTGLMailboxReadData)(controller,command,data);
+ const uint32_t r=FunctionCast(wrapTGLMailboxReadData,self->orgTGLMailboxReadData)(controller,command,data);
+ g15PcRec(1,command,data,r); return r;
 }
 
 void XE::wrapTGLMailboxWrite(void *controller, uint32_t command, uint32_t data, bool microWait) {
@@ -18252,6 +20751,7 @@ void XE::wrapTGLMailboxWrite(void *controller, uint32_t command, uint32_t data, 
  // No logging, registry calls, or sleep may be added to the microWait path.
  if (!lease.acquired()) { __atomic_fetch_add(&tglPcodeGateFailures[2],1,__ATOMIC_RELAXED);return; }
  FunctionCast(wrapTGLMailboxWrite,self->orgTGLMailboxWrite)(controller,command,data,microWait);
+ g15PcRec(2,command,data,0);
 }
 
 // EDRAM hook starts after native forcewake acquisition and returns before
@@ -18607,6 +21107,7 @@ uint32_t XE::wrapTGLTopDDC(void *fb, int connection, uint32_t block, uint32_t ty
 }
 
 uint32_t XE::wrapTGLRegisterRead(void *access, unsigned long reg) {
+ g15DcTouch(reg); // G15: DC por software
  if(comboClockAccess(access))reg=comboClockTransaction.translation.reg(reg,XELPComboClock::donorPC(callbackXE->framebufferClockImage,reinterpret_cast<uintptr_t>(__builtin_return_address(0))));
  const bool trace=tglTransitionRegister(reg);
  if(trace)tglTransitionRecord(35,false,access,reg,tglConnectionCaller(__builtin_return_address(0)),0);
@@ -20123,6 +22624,7 @@ uint32_t XE::wrapTGLDisableDisplay(void *controller, void *fb, void *path, uint8
 		endTGLBootMode(path);
 	auto caller = __builtin_return_address(0);
 	tglObservePath(nullptr, path, 4, false, 0, flag, caller);
+	g15PsrLeave(2); // G15 PSR: sai antes de desligar a tela
 	auto s = callbackXE;
 	auto port = path ? *reinterpret_cast<void **>(static_cast<uint8_t *>(path) + 0x3648) : nullptr;
 	auto &tx = tglClockOffTransaction;
@@ -20561,6 +23063,108 @@ void XE::wrapTGLComboEnableClocks(void *controller,void *port,void *other,uint32
     FunctionCast(wrapTGLComboEnableClocks,callbackXE->orgComboEnableClocks)(controller,port,other,params);
 }
 
+uint32_t XE::wrapADLSSetMode(void *controller,void *fb,void *path,const void *timing) {
+    // G15 (09/11, testes 14-15): no despertar via Doze -> Wake o AUX do eDP dava "Time out" com o painel LIGADO
+    // (PP_STATUS 0x80000008) e "DBUF 2 power up timeout": a energia do canal AUX A (power well separado, que a Apple
+    // liga sob demanda) ficava desligada. Depois de um repouso: liga o painel se preciso, liga o power well do AUX A
+    // (PWR_WELL_CTL_AUX2 0x45444: bit1 pede, bit0 estado) e grava os registradores de energia antes/depois.
+    static uint32_t rec[24];
+    static const uint32_t regs[]={0x45404,0x45444,0x45504,0x45008,0x44FE8,0x64010,0xC7200,0xC7204};
+    // (09/11 noite) O mesmo vale FORA do repouso: uma troca de modo com o sistema rodando (60 <-> 120 Hz, preferencias
+    // do WindowServer) faz modeset completo e o link training falhava na fase 1 ("Phase 1 of link training failed",
+    // 0xe00002bc) com a tela preta. Agora a energia do painel/AUX A e garantida em todo modeset do eDP do ADL-S.
+    // rec[20] = modesets totais, rec[21] = repousos ate aqui. -wex-g15-setmode-sleeponly volta ao comportamento antigo.
+    void *access=*reinterpret_cast<void **>(static_cast<uint8_t *>(controller)+0xC40);
+    g15PsrLeave(1); // G15 PSR: sai antes de qualquer modeset
+    static int sleepOnly=-1;if(sleepOnly<0)sleepOnly=checkKernelArgument("-wex-g15-setmode-sleeponly");
+    const bool after=(g15WillSleepN || !sleepOnly) && callbackXE->adlsDisplaySelected && callbackXE->adlsWiring.panel;
+    if(after) {
+        rec[0]++;rec[20]++;rec[21]=static_cast<uint32_t>(g15WillSleepN);rec[1]=0;
+        for(unsigned k=0;k<8;++k)rec[2+k]=wrapTGLRegisterRead(access,regs[k]);
+        const uint32_t st=rec[8];
+        if(callbackXE->adlsPanelPowerFn && st!=~0U && !(st&0x80000000U)) {
+            rec[1]|=1;reinterpret_cast<uint32_t (*)(void *,uint32_t)>(callbackXE->adlsPanelPowerFn)(controller,1);
+        }
+        // (10/11) Tela apagada por inatividade e acesa sem repouso (FB0 Doze -> Wake): G15ADLSSetModeFail mostrou o PLL do
+        // CDCLK DESLIGADO (0x46070 = 0x22: razao 34, sem o bit 31), DC_STATE_EN = 2 (DC6 permitido) e a fatia 1 do DBUF
+        // desligada; sem CDCLK o DBUF nao liga ("DBUF 2 power up timeout") e o AUX A da timeout. No boot o mesmo PLL so
+        // liga pelo nosso G15ADLSCDClockFix (a Apple calcula uma frequencia que o ADL-S nao tem). Aqui, se o PLL estiver
+        // desligado: tira o DC5/DC6 (como o "DC off" do i915 antes de mexer no display), religa o CDCLK pelo
+        // setCDClockFrequency da Apple com o PLL certo para a referencia e pede energia as duas fatias do DBUF.
+        // rec[1]: 4 = DC tirado, 8 = CDCLK religado, 16 = DBUF pedido. -wex-g15-wakefix-off desliga.
+        static int wakeFixOff=-1;if(wakeFixOff<0)wakeFixOff=checkKernelArgument("-wex-g15-wakefix-off");
+        const uint32_t cdpll=wrapTGLRegisterRead(access,0x46070);
+        if(!wakeFixOff && cdpll!=~0U && !(cdpll&0x80000000U)) {
+            const uint32_t dc=wrapTGLRegisterRead(access,0x45504);
+            if(dc!=~0U && (dc&3)) {rec[1]|=4;wrapTGLRegisterWrite(access,0x45504,dc&~3U);IODelay(100);}
+            const uint32_t ref=wrapTGLRegisterRead(access,0x51004)>>29;
+            static const uint64_t pll[]={19200000ULL*68,24000000ULL*54,38400000ULL*34};
+            if(ref<3 && callbackXE->adlsSetCDClock) {
+                rec[1]|=8;reinterpret_cast<void (*)(void *,uint64_t)>(callbackXE->adlsSetCDClock)(controller,pll[ref]);
+            }
+            static const uint32_t dbuf[]={0x45008,0x44FE8};
+            for(auto d:dbuf) {
+                const uint32_t v=wrapTGLRegisterRead(access,d);
+                if(v==~0U || (v&0x40000000U))continue;
+                rec[1]|=16;wrapTGLRegisterWrite(access,d,v|0x80000000U);
+                for(unsigned t=0;t<100 && !(wrapTGLRegisterRead(access,d)&0x40000000U);++t)IODelay(10);
+            }
+        }
+        static int auxOff=-1;if(auxOff<0)auxOff=checkKernelArgument("-wex-g15-auxa-off");
+        const uint32_t aux=wrapTGLRegisterRead(access,0x45444);
+        if(!auxOff && aux!=~0U && !(aux&1)) {
+            rec[1]|=2;wrapTGLRegisterWrite(access,0x45444,aux|2);
+            for(unsigned t=0;t<100 && !(wrapTGLRegisterRead(access,0x45444)&1);++t)IODelay(10);
+        }
+    }
+    // (10/11) Tela apagada por inatividade (FB0 Wake -> Doze, sem repouso) e acesa de novo: "DBUF 2 power up timeout",
+    // AUX "ddi = 0 Time out" e link training falho mesmo com o AUX A ligado acima. O registro normal e sobrescrito pelo
+    // modeset seguinte; "G15ADLSSetModeFail" guarda so os que falham: {falhas, modeset #, resultado, acoes, 13 regs antes,
+    // 13 depois}. Regs: PWR_WELL_CTL1/2/3 (BIOS/driver/KVMR), AUX BIOS/driver, DC_STATE_EN, DBUF_CTL S1/S2, CDCLK_CTL,
+    // CDCLK_PLL_ENABLE, PP_STATUS, PP_CONTROL, DP_AUX_CH_CTL_A.
+    static const uint32_t fregs[]={0x45400,0x45404,0x45408,0x45440,0x45444,0x45504,0x45008,0x44FE8,0x46000,0x46070,0xC7200,0xC7204,0x64010};
+    uint32_t fbefore[13];
+    if(callbackXE->adlsDisplaySelected)for(unsigned k=0;k<13;++k)fbefore[k]=wrapTGLRegisterRead(access,fregs[k]);
+    const auto r=FunctionCast(wrapADLSSetMode,callbackXE->orgADLSSetMode)(controller,fb,path,timing);
+    if(r==0 && path && callbackXE->adlsDisplaySelected && callbackXE->adlsWiring.panel) { // G15 PSR: rearma no eDP (DDI A)
+        auto psrPort=*reinterpret_cast<void **>(static_cast<uint8_t *>(path)+0x3648);
+        auto psrCfg=psrPort?*reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(psrPort)+0x548):nullptr;
+        if(psrCfg && psrCfg[0]==0)g15PsrCapture(controller,psrPort,callbackXE->orgTGLRegisterRead,callbackXE->orgTGLRegisterWrite,
+            callbackXE->orgTGLReadAUX,callbackXE->orgTGLWriteAUX,callbackXE->adlsDC6On,callbackXE->adlsDC6Off);
+    }
+    if(callbackXE->adlsDisplaySelected && r!=0) {
+        static uint32_t frec[30];
+        frec[0]++;frec[1]=rec[20];frec[2]=r;frec[3]=rec[1];
+        for(unsigned k=0;k<13;++k){frec[4+k]=fbefore[k];frec[17+k]=wrapTGLRegisterRead(access,fregs[k]);}
+        IORegistryEntry::getRegistryRoot()->setProperty("G15ADLSSetModeFail",frec,sizeof(frec));
+    }
+    if(after) {
+        rec[10]=r;
+        for(unsigned k=0;k<8;++k)rec[11+k]=wrapTGLRegisterRead(access,regs[k]);
+        rec[19]=0x5E7A;
+        IORegistryEntry::getRegistryRoot()->setProperty("G15ADLSSetModePanel",rec,sizeof(rec));
+        SYSLOG("igfx","G15ADLSSetModePanel #%u acoes=%u repousos=%u resultado=0x%x PP_STATUS %x->%x AUX2 %x->%x",
+            rec[20],rec[1],rec[21],r,rec[8],rec[17],rec[3],rec[12]);
+    }
+    return r;
+}
+uint64_t XE::wrapADLSCDClockProbe(void *controller) {
+    auto access=*reinterpret_cast<void **>(static_cast<uint8_t *>(controller)+0xC40);
+    const uint32_t decimal=wrapTGLRegisterRead(access,0x46000)&0x7FF,ref=wrapTGLRegisterRead(access,0x51004)>>29;
+    static const uint32_t known[]={0x264,0x26E,0x44E,0x458,0x50E,0x518};
+    bool supported=false;for(auto v:known)supported|=decimal==v;
+    // PLL = referencia x razao (~1300 MHz), como o ICL_CDCLK_PLL_FREQ_REF_* do NootedGreen; 0=19,2 1=24 2=38,4 MHz.
+    static const uint64_t pll[]={19200000ULL*68,24000000ULL*54,38400000ULL*34};
+    uint32_t record[]={1,decimal,ref,supported,0};
+    if(!supported && ref<3) {
+        FunctionCast(wrapADLSCDClockProbe,callbackXE->adlsDisableCDClock)(controller);
+        reinterpret_cast<void (*)(void *,uint64_t)>(callbackXE->adlsSetCDClock)(controller,pll[ref]);
+        record[4]=wrapTGLRegisterRead(access,0x46000)&0x7FF;
+    }
+    IORegistryEntry::getRegistryRoot()->setProperty("G15ADLSCDClockFix",record,sizeof(record));
+    return FunctionCast(wrapADLSCDClockProbe,callbackXE->orgADLSCDClockProbe)(controller);
+}
+
 void XE::wrapADLSEnableClocks(void *controller,void *port,void *otherPort,uint32_t *params) {
     AlderLakeS::HDMIClock encoded;
     if(!adlsClockTarget(controller,port,otherPort) ||
@@ -20844,6 +23448,50 @@ void XE::tglObserveScanout(void *fb, void *plane, uint32_t event, bool done, uin
 // Per-thread slots span the synchronous gamma call; publication is after it has
 // returned and released its native register lock. Upload and readback stay separate.
 void XE::wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value) {
+	g15DcTouch(reg); // G15: DC por software
+	g15PcRead = reinterpret_cast<G15RegRd>(callbackXE->orgTGLRegisterRead);
+	value = g15PcFilter(access, reg, value, reinterpret_cast<G15RegWr>(callbackXE->orgTGLRegisterWrite)); // G15 #131 passo 1
+	g15XtFilter(access, reg, value); // G15 #131: console regravado em X antes do SURF 0 com o plano em X
+	// G15 PSR: sai antes de qualquer escrita que desligue pipe/DDI/DP_TP/painel ou mexa no CDCLK; mantem o PIPE_MISC[20].
+	if (g15PsrOn && (((reg == 0x70008 || reg == 0x64000 || reg == 0x60540) && !(value & 0x80000000U)) ||
+		(reg == 0xC7204 && !(value & 1)) || reg == 0x46000 || reg == 0x46070)) g15PsrSourceOff(4);
+	if (reg == 0x70030 && g15PsrPm) value |= 0x00100000U;
+	if (reg == 0x45444 && g15PsrOn && g15PsrAuxHeld) value |= 2U;
+	if (callbackXE->adlsDisplaySelected && g15BlNative && !g15BlBypass && (reg == 0xC8254 || reg == 0xC8258) &&
+		callbackXE->orgTGLRegisterRead) {
+		static uint32_t blmax = 0, blmin = 0;
+		if (!blmax) {
+			if (!PE_parse_boot_argn("wexblmax", &blmax, sizeof(blmax)) || !blmax) blmax = 17777;
+			if (!PE_parse_boot_argn("wexblmin", &blmin, sizeof(blmin))) blmin = 4900;
+		}
+		if (!g15BlHw) g15BlHw = FunctionCast(wrapTGLRegisterRead, callbackXE->orgTGLRegisterRead)(access, 0xC8254);
+		const bool hwOK = g15BlHw && g15BlHw != ~0U;
+		if (reg == 0xC8254) {
+			if (value) g15BlApple = value;
+			if (hwOK) value = g15BlHw;
+		} else {
+			g15BlIn = value;
+			const uint32_t ref = g15BlApple ? g15BlApple : blmax;
+			// G15 (09/11 noite): depois de um modeset completo o LightUpEDP poe o periodo do hardware (96000) no 0xE60 e a
+			// Apple passa a gravar esse mesmo periodo: com "ref != g15BlHw" o reescalonamento (e o piso wexblmin) era
+			// pulado, o brilho minimo virava duty 0 (tela apagada) e os niveis baixos ficavam abaixo do minimo do painel.
+			// O piso vale sempre.
+			if (hwOK && g15BlReqActive) {
+				// G15 (09/11 noite): depois de um modeset completo o duty da Apple deixa de acompanhar o pedido (o maximo
+				// vira ~31% e os degraus da rampa saem fora de ordem). Durante um pedido o duty vem do proprio pedido
+				// (0..65535), com o piso: igual ao que acontecia no boot (duty da Apple ~ pedido x 17777/65535).
+				const uint32_t lo = blmin < g15BlHw ? blmin : 0;
+				const uint32_t req = g15BlReq > 0xFFFF ? 0xFFFF : g15BlReq;
+				value = uint32_t(lo + uint64_t(req) * (g15BlHw - lo) / 0xFFFF);
+			} else if (hwOK && ref) {
+				const uint32_t lo = blmin < g15BlHw ? blmin : 0;
+				const uint64_t v = lo + uint64_t(value) * (g15BlHw - lo) / ref;
+				value = v > g15BlHw ? g15BlHw : uint32_t(v);
+			}
+			g15BlOut = value;
+		}
+		g15BlWrites++;  // o registro (G15ADLSBacklightNative) e publicado no wrapADLSPanelBacklight, fora deste caminho
+	}
 	if (callbackXE->tglActive && callbackXE->tglComboPLLFractionCaller &&
 		reinterpret_cast<uintptr_t>(__builtin_return_address(0)) == callbackXE->tglComboPLLFractionCaller) {
 		auto ctl = static_cast<uint8_t *>(callbackXE->tglObservationController);
@@ -20864,6 +23512,9 @@ void XE::wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value) {
 		tx.value = value; tx.pending = true;
 		return; // record the actual write later, immediately before power teardown
 	}
+	// ADL-S plane 1A coherence; outside an active window this costs one bool read.
+	if (__builtin_expect(adlsPlaneFilterActive, 0) && (reg == 0x70180 || reg == 0x70188 || reg == 0x7019C))
+		value = adlsPlaneCoherenceWrite(access, reg, value, false, __builtin_return_address(0));
 	// Linux icl_aux_power_well_enable/disable uses this PHY override only on
 	// ICL. Preserve native TGL AUX request, ACK polling and reference counts.
 	if (callbackXE->tglActive && callbackXE->tglComboAUXGateReady &&
@@ -20926,6 +23577,12 @@ void XE::wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value) {
 }
 
 void XE::wrapTGLFastRegisterWrite(void *access, unsigned long reg, uint32_t value) {
+	g15DcTouch(reg); // G15: DC por software
+	g15PcRead = reinterpret_cast<G15RegRd>(callbackXE->orgTGLRegisterRead);
+	value = g15PcFilter(access, reg, value, reinterpret_cast<G15RegWr>(callbackXE->orgTGLFastRegisterWrite)); // G15 #131 passo 1
+	g15XtFilter(access, reg, value); // G15 #131: console regravado em X antes do SURF 0 com o plano em X
+	if (__builtin_expect(adlsPlaneFilterActive, 0) && (reg == 0x70180 || reg == 0x70188 || reg == 0x7019C))
+		value = adlsPlaneCoherenceWrite(access, reg, value, true, __builtin_return_address(0)); // #131 passo 1 (gupaixao)
 	tglProgramRecord(access, reg, value, 1, __builtin_return_address(0));
 	tglStreamAck(access, reg, value, 1, __builtin_return_address(0));
 	auto irq=reg==0x190010 ? tglFBIRQBegin(0,callbackXE->tglObservationController,value,
@@ -21015,8 +23672,81 @@ void XE::wrapTGLPlaneUpdate(void *plane, bool flag) {
 void XE::wrapTGLPlaneSetup(void *plane, void *path) {
 	auto fb = *reinterpret_cast<void **>(static_cast<uint8_t *>(plane) + 0x68);
 	tglObserveScanout(fb, plane, 4, false, 0);
+	adlsPlaneCoherenceSetup(plane, fb, false);
 	FunctionCast(wrapTGLPlaneSetup, callbackXE->orgTGLPlaneSetup)(plane, path);
+	adlsPlaneCoherenceSetup(plane, fb, true);
 	tglObserveScanout(fb, plane, 4, true, 0);
+}
+
+// ADL-S plane 1A coherence (kern_adls_plane_coherence.hpp). Three points:
+//  - wrapTGLPlaneSetup: PLANE_CTL/STRIDE/SURF shadows (plane+0x100/+0x118/+0x120) before and after the donor's
+//    setupPlane, then the decision (which runs before enablePlane and programPipeScaler in hwSetMode);
+//  - wrapTGLRegisterWrite/wrapTGLFastRegisterWrite: only while a window is active (one bool read otherwise),
+//    PLANE_CTL/STRIDE/SURF of plane 1A on the controller's access manager are filtered.
+// The lock is held only around the pure decision; the coherent pair is written after it is released, through the
+// original writer, before SURF. No allocation on the write path.
+bool XE::adlsPlaneIsPrimaryA(void *plane, void *fb) {
+	if (!plane || !fb || !callbackXE->adlsDisplaySelected || !callbackXE->tglObservationController) return false;
+	auto p = static_cast<uint8_t *>(plane);
+	return *reinterpret_cast<void **>(static_cast<uint8_t *>(fb) + 0x1D0) == callbackXE->tglObservationController &&
+		*reinterpret_cast<uint32_t *>(p + 0x78) == 0 && *reinterpret_cast<uint32_t *>(p + 0x98) == 0x70180 &&
+		*reinterpret_cast<uint32_t *>(p + 0xB8) == 0x7019C;
+}
+void XE::adlsPlaneCoherenceSetup(void *plane, void *fb, bool done) {
+	using namespace ADLSPlaneCoherence;
+	if (!adlsPlaneCoherenceEnabled || !adlsPlaneLock || !adlsPlaneIsPrimaryA(plane, fb)) return;
+	auto p = static_cast<uint8_t *>(plane);
+	const Shadow sh {*reinterpret_cast<uint32_t *>(p + 0x100), *reinterpret_cast<uint32_t *>(p + 0x118),
+		*reinterpret_cast<uint32_t *>(p + 0x120)};
+	if (!done) {
+		const auto irq = IOSimpleLockLockDisableInterrupt(adlsPlaneLock);
+		auto &q = adlsPlanePending;
+		q.plane = plane; q.thread = current_thread(); q.pre = sh; q.valid = false;
+		IOSimpleLockUnlockEnableInterrupt(adlsPlaneLock, irq);
+		return;
+	}
+	// Hardware right after setupPlane (before enablePlane): enabled access manager, MMIO window covering
+	// PLANE_SURFLIVE, framebuffer online and PW1 on; ~0u stays as read.
+	Hardware h {};
+	auto ctl = static_cast<uint8_t *>(callbackXE->tglObservationController);
+	auto access = *reinterpret_cast<void **>(p + 0x90);
+	if (callbackXE->orgTGLRegisterRead && access && *reinterpret_cast<void **>(ctl + 0xC40) == access &&
+		*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(access) + 0x60) > PlaneSurfLive &&
+		*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x4210)) {
+		const auto read = FunctionCast(wrapTGLRegisterRead, callbackXE->orgTGLRegisterRead);
+		const auto power = read(access, 0x45404);
+		if (power != ~0U && (power & 1)) {
+			h.read = true; h.ctl = read(access, PlaneCtl); h.stride = read(access, PlaneStride);
+			h.surf = read(access, PlaneSurf); h.size = read(access, PlaneSize);
+		}
+	}
+	const uint32_t fb4330 = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x4330);
+	const auto irq = IOSimpleLockLockDisableInterrupt(adlsPlaneLock);
+	auto &q = adlsPlanePending;
+	if (q.plane == plane && q.thread == current_thread()) {
+		q.post = sh; q.valid = true;
+		decide(adlsPlaneState, q.pre, q.post, fb4330, h, adlsBootVideo);
+		q.valid = false;
+		adlsPlaneFilterActive = active(adlsPlaneState);
+	}
+	IOSimpleLockUnlockEnableInterrupt(adlsPlaneLock, irq);
+}
+// MMIO boundary (only with adlsPlaneFilterActive). Returns the value to write; writes the coherent pair first
+// when the first own SURF of the boot arrives (SURF last, a single arm).
+uint32_t XE::adlsPlaneCoherenceWrite(void *access, unsigned long reg, uint32_t value, bool fast, void *caller) {
+	using namespace ADLSPlaneCoherence;
+	auto ctl = static_cast<uint8_t *>(callbackXE->tglObservationController);
+	if (!adlsPlaneLock || !ctl || !access || *reinterpret_cast<void **>(ctl + 0xC40) != access) return value;
+	const auto irq = IOSimpleLockLockDisableInterrupt(adlsPlaneLock);
+	const auto w = filter(adlsPlaneState, static_cast<uint32_t>(reg), value);
+	adlsPlaneFilterActive = active(adlsPlaneState);
+	IOSimpleLockUnlockEnableInterrupt(adlsPlaneLock, irq);
+	for (uint32_t i = 0; i < w.count; ++i) {
+		tglProgramRecord(access, w.reg[i], w.data[i], uint32_t(fast) | 0x10, caller);
+		if (fast) FunctionCast(wrapTGLFastRegisterWrite, callbackXE->orgTGLFastRegisterWrite)(access, w.reg[i], w.data[i]);
+		else FunctionCast(wrapTGLRegisterWrite, callbackXE->orgTGLRegisterWrite)(access, w.reg[i], w.data[i]);
+	}
+	return w.value;
 }
 
 // Capture the native input without rewriting color/clock contracts. The first

@@ -262,7 +262,11 @@ inline Ports parse(const void *data,size_t length,Family family,const uint8_t *i
             // Identical wire records carry no competing ownership. Preserve
             // every byte (including the native handle) when deciding equality.
             if(!memcmp(records[d],c,stride))continue;
-            r.status=Status::Conflict;return r;
+            // G15 (03/11): a VBT do Dell G15 5530 (Hybrid) tem 2 entradas DIFERENTES no DVO 8 (DP/HDMI e HDMI, DDC
+            // diferentes). O i915 so avisa e fica com a 1a; aqui tambem, marcando a porta como ambigua (nunca HDMI fixa).
+            // So vale fora do painel: duplicata que disputa o eDP (tipo 0x1004 em qualquer das duas) segue o 0.8.3 (Conflict).
+            if((type&0x1004)==0x1004 || (u16(records[d]+2)&0x1004)==0x1004){r.status=Status::Conflict;return r;}
+            r.ambiguous|=1U<<d;continue;  // sem ++unmapped: o nativePPS0 recusa o painel se houver unmapped
         }
         records[d]=c;if((type&0x1004)==0x1004)panelHandle=u16(c);
         auto &q=r.port[d];q.type=type;q.dvo=c[16];q.ddc=c[19];q.aux=c[25];q.flags=c[23];q.capabilities=c[33];q.hdmiPreset=c[7]&31;

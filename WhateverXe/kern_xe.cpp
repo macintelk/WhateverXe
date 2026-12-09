@@ -126,6 +126,10 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_push_wait.hpp"
 #include <kern/sched_prim.h>
 #include "kern_tgl_reset_poll.hpp"
+#include "kern_tgl_posh_domain_policy.hpp"   // -wex-tgl-no-posh (moliyu 320ae85, WhateverXe#294)
+namespace {
+void tglInstallPOSHOff(KernelPatcher &,KernelPatcher::KextInfo *,mach_vm_address_t,size_t);
+}
 #include "kern_tgl_aux_call.hpp"
 #include "kern_xelp_video_irq.hpp"
 
@@ -666,9 +670,64 @@ static bool tglCPSRestorePointer(void *context,uintptr_t caller) {
  __atomic_fetch_add(&tglCPSCounts[15],1,__ATOMIC_RELAXED);
  return true;
 }
+// -wex-tgl-no-posh: repair restored RCS LRC POSH fields (CTX_CTRL bit 4 and
+// POSH_LRCA) on both initWithOptions and beginReset (moliyu 320ae85).
+bool tglPOSHRepairEnabled {};
+uint32_t tglPOSHRepairCounts[4] {};
+static volatile uint32_t *tglPOSHImage(void *context, uint64_t &lengthOut) {
+ auto c=static_cast<uint8_t *>(context);
+ if(!c || c[TGLPOSHOff::EngineOffset]!=0 || !tglCPSCPUAddress)return nullptr;
+ auto buffer=*reinterpret_cast<uint8_t **>(c+0x98);
+ if(!buffer)return nullptr;
+ const uint64_t len=*reinterpret_cast<uint64_t *>(buffer+0x20);
+ auto img=static_cast<volatile uint32_t *>(reinterpret_cast<void *(*)(void *)>(tglCPSCPUAddress)(buffer));
+ if(!TGLPOSHOff::lrcLayoutValid(img,len))return nullptr;
+ lengthOut=len;
+ return img;
+}
+static void tglPOSHRepair(void *context,bool reset,uint32_t savedLRCA) {
+ uint64_t len {};
+ auto img=tglPOSHImage(context,len);
+ if(!img) { __atomic_fetch_add(&tglPOSHRepairCounts[TGLPOSHOff::Declined],1,__ATOMIC_RELAXED);return; }
+ const uint8_t flags=static_cast<uint8_t *>(context)[TGLPOSHOff::FlagsOffset];
+ const auto outcome=TGLPOSHOff::applyRepair(img,len,flags,reset,savedLRCA);
+ if(outcome==TGLPOSHOff::KeptPOSH)return;
+ if(outcome<=TGLPOSHOff::Declined)__atomic_fetch_add(&tglPOSHRepairCounts[outcome],1,__ATOMIC_RELAXED);
+ if(outcome==TGLPOSHOff::Declined)return;
+ asm volatile("clflush (%0)"::"r"(&img[TGLPOSHOff::ControlValOffset/4]):"memory");
+ asm volatile("clflush (%0)"::"r"(&img[TGLPOSHOff::LRCAValOffset/4]):"memory");
+ asm volatile("mfence":::"memory");
+}
+bool tglPOSHRepairSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t out[5] {1};
+ for(unsigned i=0;i<4;++i)out[i+1]=__atomic_load_n(&tglPOSHRepairCounts[i],__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(out,sizeof(out));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+__attribute__((noinline)) static void tglPOSHRepairSetup(bool cpsOK,bool adlRCSProfile) {
+ const bool poshRepairRequested=true;
+ tglPOSHRepairEnabled=cpsOK && poshRepairRequested && !adlRCSProfile;
+ IORegistryEntry::getRegistryRoot()->setProperty("TGLPOSHRepairRequested",poshRepairRequested);
+ IORegistryEntry::getRegistryRoot()->setProperty("TGLPOSHRepairReady",tglPOSHRepairEnabled);
+ if(tglPOSHRepairEnabled) if(auto live=OSSerializer::forTarget(nullptr,tglPOSHRepairSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("TGLPOSHRepairLive",live);live->release();
+ }
+}
+__attribute__((noinline)) static void tglPOSHBoot(KernelPatcher &patcher,KernelPatcher::KextInfo *kext,mach_vm_address_t address,size_t size,bool adlRCSProfile) {
+ if(!adlRCSProfile){tglInstallPOSHOff(patcher,kext,address,size);return;}
+ IORegistryEntry::getRegistryRoot()->setProperty("TGLPOSHOffRequested",true);
+ IORegistryEntry::getRegistryRoot()->setProperty("TGLPOSHOff",false);
+}
 bool tglCPSRestore(void *context) {
  const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+ const bool reset=caller!=tglCPSRestoreCaller;
+ uint32_t savedLRCA {};
+ if(tglPOSHRepairEnabled && reset) {
+  uint64_t len {};
+  if(auto img=tglPOSHImage(context,len))savedLRCA=img[TGLPOSHOff::LRCAValOffset/4];
+ }
  const bool result=FunctionCast(tglCPSRestore,tglCPSRestoreOriginal)(context);
+ if(result && tglPOSHRepairEnabled)tglPOSHRepair(context,reset,savedLRCA);
  if(result && caller==tglCPSRestoreCaller)adlnCaptureOwnedGolden(context);
  return result && tglCPSRestorePointer(context,caller) &&
   (caller!=tglCPSRestoreCaller || tglAlderLakeNGoldenRestore(context));
@@ -13271,7 +13330,9 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
  }
  const bool surfaceABIReady=tglInstallSonomaSurfaceABI(patcher,index,address,size,false);
  IORegistryEntry::getRegistryRoot()->setProperty("TGLSonomaSurfaceAcceleratorReady",surfaceABIReady);
- if(adlnDetected && (checkKernelArgument("-wex-adln-kernel-ctx") || adlnNativeRCSProfileRequested))adlnPrepareRCSProfile(patcher,index,address,size);
+ const bool adlRCSProfile=adlnDetected && (checkKernelArgument("-wex-adln-kernel-ctx") || adlnNativeRCSProfileRequested);
+ tglPOSHBoot(patcher,currentGraphics,address,size,adlRCSProfile);   // fora da funcao: limite de pilha de boot (6144)
+ if(adlRCSProfile)adlnPrepareRCSProfile(patcher,index,address,size);
    // Serialize only the two direct stores in detectEDRAM. The original
    // forcewake and 1000ms sleep remain outside the shared gate.
    {
@@ -14055,6 +14116,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			patcher.clearError();
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLCPSColorPipeReady",cpsOK);
+			tglPOSHRepairSetup(cpsOK,adlRCSProfile);
 			g15FbResBoot(patcher,index,address,size); // G15 #131: console do GOP descrito LINEAR
 			// Linux Gen12 Wa_18022495364: an INDIRECT_CTX cache invalidation,
 			// distinct from ring PIPE_CONTROL. Keep the per-context batch intact.
@@ -14945,11 +15007,11 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				patcher.clearError();
 				
 				KernelPatcher::RouteRequest gen11[] {
-										{"__ZN31AppleIntelFramebufferController18hwInitializeCStateEv", Gen11::callback->hwInitializeCState, Gen11::callback->ohwInitializeCState},
-										{"__ZN31AppleIntelFramebufferController20hwConfigureCustomAUXEb", Gen11::callback->hwConfigureCustomAUX, Gen11::callback->ohwConfigureCustomAUX},
-										};
-										patcher.routeMultiple(index, gen11, arrsize(gen11), address, size);
-										patcher.clearError();
+														{"__ZN31AppleIntelFramebufferController18hwInitializeCStateEv", Gen11::callback->hwInitializeCState, Gen11::callback->ohwInitializeCState},
+														{"__ZN31AppleIntelFramebufferController20hwConfigureCustomAUXEb", Gen11::callback->hwConfigureCustomAUX, Gen11::callback->ohwConfigureCustomAUX},
+														};
+														patcher.routeMultiple(index, gen11, arrsize(gen11), address, size);
+														patcher.clearError();
 				
 			}
 
@@ -24689,3 +24751,31 @@ void XE::wrapTGLWriteDekel(void *port, uint32_t index, uint32_t value) {
 #include "kern_dsi_adapter_lifecycle.inc"
 #include "kern_display13_framebuffer_power.inc"
 #include "kern_dsi_adapter_diagnostics.inc"
+
+// Opt-in -wex-tgl-no-posh (moliyu 320ae85, WhateverXe#294): patch runtime queue graphics context params (0xB0BC0)
+// from 0x1C to 0x0C while keeping startup/golden 0xB09A4 intact.
+namespace {
+void tglInstallPOSHOff(KernelPatcher &patcher, KernelPatcher::KextInfo *kextInfo, mach_vm_address_t address, size_t size) {
+	auto root = IORegistryEntry::getRegistryRoot();
+	const bool requested = true;
+	root->setProperty("TGLPOSHOffRequested", requested);
+	if (!requested) {
+		root->setProperty("TGLPOSHOff", false);
+		return;
+	}
+	bool ready = kextInfo && TGLPOSHOff::qualifyQueuePatch(reinterpret_cast<const uint8_t *>(address), size);
+	if (ready) {
+		auto site = reinterpret_cast<uint8_t *>(address + TGLPOSHOff::QueueCopyOffset);
+		KernelPatcher::LookupPatch patch {kextInfo, TGLPOSHOff::BeforeBytes, TGLPOSHOff::AfterBytes, sizeof(TGLPOSHOff::BeforeBytes), 1};
+		patcher.applyLookupPatch(&patch, site, sizeof(TGLPOSHOff::BeforeBytes) + 1);
+		ready = patcher.getError() == KernelPatcher::Error::NoError &&
+		        memcmp(site, TGLPOSHOff::AfterBytes, sizeof(TGLPOSHOff::AfterBytes)) == 0 &&
+		        memcmp(reinterpret_cast<const void *>(address + TGLPOSHOff::InitCopyOffset),
+		               TGLPOSHOff::BeforeBytes, sizeof(TGLPOSHOff::BeforeBytes)) == 0;
+		patcher.clearError();
+	}
+	root->setProperty("TGLPOSHOff", ready);
+	if (!ready)
+		SYSLOG("igfx", "TGL POSH-off patch not applied (donor bytes differ)");
+}
+}

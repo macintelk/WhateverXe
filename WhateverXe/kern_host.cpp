@@ -52,8 +52,8 @@ void XeHost::init() {
  lilu.onKextLoadForce(&surface);
  xe.init();
  XeDataAccess::init();
-	nblu.init();
  g15KbdWakeInit();
+	nblu.init();
 }
 void XeHost::captureFirmware() {
  auto info=DeviceInfo::create();if(!info)return;
@@ -109,8 +109,8 @@ void XeHost::processKernel(KernelPatcher &patcher) {
   }
  }
 	nblu.iGPU=gpu;
-		nblu.deviceId = WIOKit::readPCIConfigValue(nblu.iGPU, WIOKit::kIOPCIConfigDeviceID);
-		nblu.pciRevision = WIOKit::readPCIConfigValue(nblu.iGPU, WIOKit::kIOPCIConfigRevisionID);
+			nblu.deviceId = WIOKit::readPCIConfigValue(nblu.iGPU, WIOKit::kIOPCIConfigDeviceID);
+			nblu.pciRevision = WIOKit::readPCIConfigValue(nblu.iGPU, WIOKit::kIOPCIConfigRevisionID);
  if(!active || resetFramebuffer==FB_DETECT){resetFramebuffer=FB_NONE;if(!systemWakeRecovery)graphics.switchOff();}
  DeviceInfo::deleter(info);
 }

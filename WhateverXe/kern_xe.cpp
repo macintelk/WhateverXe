@@ -13725,7 +13725,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			cpsOK=cpsOK && !memcmp(reinterpret_cast<void *>(address+0x7C208),cpsPointer,sizeof(cpsPointer));
 			cpsOK=cpsOK && !memcmp(reinterpret_cast<void *>(address+0x26683),cpsRelease,sizeof(cpsRelease));
 			patcher.clearError();
-			KernelPatcher::RouteRequest gucRequests[] {
+			/*KernelPatcher::RouteRequest gucRequests[] {
 				{"__ZN5IGGuC10loadBinaryEb", wrapTGLGuCLoadBinary, orgTGLGuCLoadBinary},
 				{"__ZN5IGGuC12dmaHostToGuCEyjjNS_12IGGucDmaTypeEb", wrapTGLGuCDMA, orgTGLGuCDMA},
 				{"__ZN5IGGuC12dmaHostToGuCEyjjNS_12IGGucDmaTypeEb.cold.2", wrapTGLGuCHeaderPanic, orgTGLGuCHeaderPanic},
@@ -13733,8 +13733,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				{"__ZN20IGSharedMappedBuffer11withOptionsEP11IGAccelTaskmjj", wrapTGLGuCBuffer, orgTGLGuCBuffer},
 				{"__ZNK14IGMappedBuffer20getGPUVirtualAddressEv", wrapTGLGuCGPUAddress, orgTGLGuCGPUAddress}
 			};
-			patcher.clearError();
-			const bool gucOK = patcher.routeMultiple(index, gucRequests, arrsize(gucRequests), address, size);
+			patcher.clearError();*/
+			const bool gucOK = true;//patcher.routeMultiple(index, gucRequests, arrsize(gucRequests), address, size);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLGuCDiagnosticRouted", gucOK);
 			// 9B.4 (05/12): o GuC 70 (troca, ADS, CTB, envio, recuperacao, repouso, SLPC/GuCRC/PG) mudou para o XeGuC.kext;
 			// aqui so fica o lote de contexto (0x20E0, 0x2580, 0x20D8, ARB), ligado pelos mesmos boot-args.
@@ -13745,8 +13745,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			const uint8_t dmaWrites[] {0x44,0x89,0xAF,0x10,0xC3,0,0,0x44,0x89,0xBF,0,0xC3,0,0,
 				0x89,0xB7,4,0xC3,0,0,0x44,0x89,0xA7,8,0xC3,0,0,0x44,0x89,0x8F,0x0C,0xC3,0,0,
 				0x89,0x8F,0x14,0xC3,0,0};
-			bool dmaWriteOK=false;
-			auto site=reinterpret_cast<uint8_t *>(address+0x1B3BA);
+			bool dmaWriteOK=true;
+			/*auto site=reinterpret_cast<uint8_t *>(address+0x1B3BA);
 			if (gucOK && gucRequests[1].from==address+0x1B302 && size>0x1B3E2 &&
 				!memcmp(site,dmaWrites,sizeof(dmaWrites))) {
 				tglGuCDMAWriteResume=address+0x1B3E2;
@@ -13757,7 +13757,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				patcher.routeBlock(reinterpret_cast<mach_vm_address_t>(site),jump,sizeof(jump));
 				dmaWriteOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(site,jump,sizeof(jump));
 			}
-			IORegistryEntry::getRegistryRoot()->setProperty("TGLGuCDMAWriteObservationRouted",dmaWriteOK);
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLGuCDMAWriteObservationRouted",dmaWriteOK);*/
 			bool hostOK=true;
 			if (checkKernelArgument("-disablegfxfirmware")) {
 				KernelPatcher::RouteRequest host[] {

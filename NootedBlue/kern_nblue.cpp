@@ -46,6 +46,7 @@ void NBlue::init() {
 	
 	gen11.init();
 	dyldpatches.init();
+	//agfxhda.init();
 	
     lilu.onPatcherLoadForce(
         [](void *user, KernelPatcher &patcher) { static_cast<NBlue *>(user)->processPatcher(patcher); }, this);

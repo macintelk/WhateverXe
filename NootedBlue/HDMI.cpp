@@ -7,14 +7,12 @@
 #include <Headers/kern_api.hpp>
 
 static const char *pathAppleGFXHDA = "/System/Library/Extensions/AppleGFXHDA.kext/Contents/MacOS/AppleGFXHDA";
-static const char *pathAppleHDA = "/System/Library/Extensions/AppleHDA.kext/Contents/MacOS/AppleHDA";
 
 static KernelPatcher::KextInfo kextAppleGFXHDA {"com.apple.driver.AppleGFXHDA", &pathAppleGFXHDA, 1, {true}, {},
     KernelPatcher::KextInfo::Unloaded};
-static KernelPatcher::KextInfo kextAppleHDA {"com.apple.driver.AppleHDA", &pathAppleHDA, 1, {true}, {},
-    KernelPatcher::KextInfo::Unloaded};
 
-static const char *pathAppleHDAController = "/System/Library/Extensions/AppleHDA.kext/Contents/PlugIns/AppleHDAController.kext";
+static const char *pathAppleHDAController =
+"/EFI/OC/Kexts/SimpleHDA.kext/Contents/Resources/Payload/AppleHDA.kext/Contents/PlugIns/AppleHDAController.kext/Contents/MacOS/AppleHDAController";
 static KernelPatcher::KextInfo kextAppleHDAController {"com.apple.driver.AppleHDAController", &pathAppleHDAController, 1, {true}, {},
     KernelPatcher::KextInfo::Unloaded};
 
@@ -22,9 +20,28 @@ HDMI *HDMI::callback = nullptr;
 
 void HDMI::init() {
     callback = this;
-    //lilu.onKextLoadForce(&kextAppleGFXHDA);
-    //lilu.onKextLoadForce(&kextAppleHDA);
+    lilu.onKextLoadForce(&kextAppleGFXHDA);
     //lilu.onKextLoadForce(&kextAppleHDAController);
+	
+	lilu.onKextLoadForce(
+		  nullptr, 0,
+		  [](void *user, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+			  static_cast<HDMI *>(user)->processKext(patcher, index, address, size);
+		  },this);
+	
+}
+
+bool isAlreadyRouted(KernelPatcher& patcher, const size_t id, const char* const symbol,
+					 const mach_vm_address_t slide, const size_t size)
+{
+	const auto from = patcher.solveSymbol(id, symbol, slide, size);
+	if (from == 0) {
+		patcher.clearError();
+		return false;
+	}
+
+	const auto* const bytes = reinterpret_cast<const UInt8*>(from);
+	return bytes[0] == 0xE9 || bytes[0] == 0xEB || (bytes[0] == 0xFF && bytes[1] == 0x25);
 }
 
 bool HDMI::processKext(KernelPatcher &patcher, size_t id, mach_vm_address_t slide, size_t size) {
@@ -32,43 +49,43 @@ bool HDMI::processKext(KernelPatcher &patcher, size_t id, mach_vm_address_t slid
 	return false;
 	
     if (kextAppleGFXHDA.loadIndex == id) {
-        const UInt32 probeFind = 0xAB381002;
-		const UInt32 probeRepl = 0;//callback->deviceId <= 0x15DD ? 0x15DE1002 : 0x16371002;
-        bool catalina = getKernelVersion() == KernelVersion::Catalina;
-		
+       
 
-        const LookupPatchPlus patches[] = {
-            {&kextAppleGFXHDA, reinterpret_cast<const UInt8 *>(&probeFind), reinterpret_cast<const UInt8 *>(&probeRepl),
-                sizeof(probeFind), 1},
-            {&kextAppleGFXHDA, kCreateAppleHDAWidget1Original, kCreateAppleHDAWidget1OriginalMask,
-                kCreateAppleHDAWidget1Patched, kCreateAppleHDAWidget1PatchedMask, catalina ? 2U : 1},
-        };
-		SYSLOG_COND(!LookupPatchPlus::applyAll(patcher, patches, slide, size), "AGFXHDA", "Failed to apply patches");
+		KernelPatcher::SolveRequest solveRequests[] = {
+			
+			{"__ZTVN33AppleGFXHDAFunctionGroup_8086280C9MetaClassE", this->orgFunctionGroupTahiti},
+			{"__ZTVN26AppleGFXHDAWidget_8086280F9MetaClassE", this->orgWidget1002AAA0},
+		};
+		PANIC_COND(!patcher.solveMultiple(id, solveRequests, slide, size, true), "AGFXHDA", "Failed to solve symbols");
 
-        if (catalina) {
-            const LookupPatchPlus patch {&kextAppleGFXHDA, kCreateAppleHDACatalinaOriginal,
-                kCreateAppleHDACatalinaOriginalMask, kCreateAppleHDACatalinaPatched, kCreateAppleHDACatalinaPatchedMask,
-                1};
-			SYSLOG_COND(!patch.apply(patcher, slide, size), "AGFXHDA", "Failed to apply patch");
-        } else {
-            const LookupPatchPlus patches[] = {
-				
-                {&kextAppleGFXHDA, kCreateAppleHDAFunctionGroup1Original, kCreateAppleHDAFunctionGroup1Patched, 1},
-                {&kextAppleGFXHDA, kCreateAppleHDAFunctionGroup2Original, kCreateAppleHDAFunctionGroup2Patched, 1},
-                {&kextAppleGFXHDA, kCreateAppleHDAWidget2Original, kCreateAppleHDAWidget2OriginalMask,
-                    kCreateAppleHDAWidget2Patched, 1},
-                {&kextAppleGFXHDA, kCreateAppleHDAOriginal, kCreateAppleHDAOriginalMask, kCreateAppleHDAPatched,
-                    kCreateAppleHDAPatchedMask, 2},
-                {&kextAppleGFXHDA, kCreateAppleHDA2Original, kCreateAppleHDA2OriginalMask, kCreateAppleHDA2Patched,
-                    kCreateAppleHDA2PatchedMask, 2},
-            };
-            SYSLOG_COND(!LookupPatchPlus::applyAll(patcher, patches, slide, size), "AGFXHDA", "Failed to apply patches");
-        }
+		// Another plugin (AppleALC routes AppleGFXHDAController::probe) may have installed a short jump on a
+		// symbol we also route.  Lilu panics when a long multiroute is attempted on top of a short route, so
+		// filter the already-routed symbols out; the plugin that owns them keeps handling them.
+		KernelPatcher::RouteRequest routeRequests[] = {
+			{"__ZN21AppleGFXHDAController5probeEP9IOServicePi", wrapProbe, this->orgProbe},
+			{"__ZN31AppleGFXHDAFunctionGroupFactory27createAppleHDAFunctionGroupEP11DevIdStruct",
+			 wrapCreateAppleHDAFunctionGroup, this->orgCreateAppleHDAFunctionGroup},
+			{"__ZN24AppleGFXHDAWidgetFactory20createAppleHDAWidgetEP11DevIdStruct", wrapCreateAppleHDAWidget,
+			 this->orgCreateAppleHDAWidget},
+		};
+
+		auto routed = true;
+		for (auto& request : routeRequests) {
+			if (isAlreadyRouted(patcher, id, request.symbol, slide, size)) {
+				SYSLOG("AGFXHDA", "`%s` is already routed by another plugin; leaving it to that plugin",
+					   request.symbol);
+				continue;
+			}
+
+			routed &= patcher.routeMultipleLong(id, &request, 1, slide, size);
+		}
+
+		PANIC_COND(!routed, "AGFXHDA", "Failed to route symbols");
 
         return true;
     } else if (kextAppleHDAController.loadIndex == id) {
 
-        auto catalina = getKernelVersion() == KernelVersion::Catalina;
+        /*auto catalina = getKernelVersion() == KernelVersion::Catalina;
 
         if (!catalina){
 
@@ -82,18 +99,70 @@ bool HDMI::processKext(KernelPatcher &patcher, size_t id, mach_vm_address_t slid
         SYSLOG_COND(!LookupPatchPlus::applyAll(patcher, patches, slide, size), "kextAppleHDAController", "Failed to apply patches: %d",
             patcher.getError());
         }
-
-     } else if (kextAppleHDA.loadIndex == id) {
-        LookupPatchPlus patches[] = {
-            {&kextAppleHDA, kAHDACreate1Original, kAHDACreate1Patched, 2},
-            {&kextAppleHDA, kAHDACreate2Original, kAHDACreate2OriginalMask, kAHDACreate2Patched,
-                kAHDACreate2PatchedMask, 2},
-            {&kextAppleHDA, kAHDACreate3Original, kAHDACreate3Mask, kAHDACreate3Patched, 2},
-        };
-        SYSLOG_COND(!LookupPatchPlus::applyAll(patcher, patches, slide, size), "AHDA", "Failed to apply patches");
-
-        return true;
-    }
+		
+		return true;*/
+     }
 
     return false;
+}
+
+IOService* HDMI::wrapProbe(IOService* that, IOService* provider, SInt32* score)
+{
+	const auto dev = OSDynamicCast(IOPCIDevice, provider);
+	if (dev == nullptr) { return FunctionCast(wrapProbe, callback->orgProbe)(that, provider, score); }
+
+	const auto vendorID = WIOKit::readPCIConfigValue(dev, WIOKit::kIOPCIConfigVendorID);
+	const auto deviceID = WIOKit::readPCIConfigValue(dev, WIOKit::kIOPCIConfigDeviceID);
+
+	//provider->setName("HDAU");
+
+	//UInt8 bytes[] = {0x00};
+	//dev->setProperty("built-in", bytes, sizeof(bytes));
+
+
+	callback->controller.provider(that)                   = provider;
+	callback->controller.vendorID(that)                   = vendorID;
+	callback->controller.deviceID(that)                   = deviceID;
+	callback->controller.integratedCodecAddressMask(that) = 0x1;
+	callback->controller.codecAddressMask(that)           = 0x1;
+	callback->controller.useRirb(that)                    = true;
+	callback->controller.timeIntervalFilterOrder(that)    = 9;
+	callback->controller.intIndex(that)                   = 1;
+	callback->controller.inputSampleLatency(that)         = 1;
+	callback->controller.outputSampleLatency(that)        = 1;
+	callback->controller.inputSafetyOffset(that)          = 0x28;
+	callback->controller.outputSafetyOffset(that)         = 0x28;
+	callback->controller.inputSafetyOffsetLowPower(that)  = 0x28;
+	callback->controller.outputSafetyOffsetLowPower(that) = 0x28;
+	callback->controller.inputEntrySize(that)             = 0x3000;
+	callback->controller.outputEntrySize(that)            = 0x3000;
+	callback->controller.regAccessReady(that)             = true;
+
+	//*score = 1;
+
+	//char hdaGfxBytes[] = "onboard-1";
+	//dev->setProperty("hda-gfx", hdaGfxBytes, sizeof(hdaGfxBytes));
+
+
+	return that;
+}
+
+void* HDMI::wrapCreateAppleHDAFunctionGroup(void* devId)
+{
+	const auto vendorID = getMember<UInt16>(devId, 0x2);
+	const auto deviceID = getMember<UInt32>(devId, 0x8);
+
+	return callback->orgFunctionGroupTahiti->alloc();
+	
+	//return FunctionCast(wrapCreateAppleHDAFunctionGroup, callback->orgCreateAppleHDAFunctionGroup)(devId);
+}
+
+void* HDMI::wrapCreateAppleHDAWidget(void* devId)
+{
+	auto vendorID = getMember<UInt16>(devId, 0x2);
+	auto deviceID = getMember<UInt32>(devId, 0x8);
+
+	return callback->orgWidget1002AAA0->alloc();
+	
+	//return FunctionCast(wrapCreateAppleHDAWidget, callback->orgCreateAppleHDAWidget)(devId);
 }

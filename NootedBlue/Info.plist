@@ -52,6 +52,48 @@
 				</dict>
 			</dict>
 		</dict>
+		<key>Intelhdmi</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.apple.driver.AppleGFXHDA</string>
+			<key>DPAlwaysDisplayRouting</key>
+			<array>
+				<integer>3</integer>
+				<integer>33</integer>
+				<integer>35</integer>
+				<integer>88</integer>
+			</array>
+			<key>DPAudioDeviceExclusion</key>
+			<array>
+				<dict>
+					<key>ManufacturerID</key>
+					<integer>1552</integer>
+					<key>ProductID</key>
+					<integer>10130</integer>
+				</dict>
+			</array>
+			<key>HighFIFOLimitSupport</key>
+			<array/>
+			<key>IOClass</key>
+			<string>AppleGFXHDA8086_38C8Controller</string>
+			<key>IOKitDebug</key>
+			<integer>0</integer>
+			<key>IOPCIMatch</key>
+			<string>0x38C88086</string>
+			<key>IOPCIUseDeviceMapper</key>
+			<true/>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+			<key>RequireMaxBusStall</key>
+			<array>
+				<dict>
+					<key>Layouts</key>
+					<array/>
+					<key>MaxBusStall</key>
+					<integer>15000</integer>
+				</dict>
+			</array>
+		</dict>
 		<key>org.b00t0x.WhateverXe</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
